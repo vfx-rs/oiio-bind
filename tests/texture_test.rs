@@ -864,11 +864,16 @@ fn handles_resolve_udim_patterns() {
 
 /// The seventh review's regressions: a missing fill wider than four channels
 /// is exact (the shim fills it, where OpenImageIO would repeat the color's
-/// first four values), and a malformed UDIM-like name is an error, not a
-/// process abort — OpenImageIO compiles the tile pattern into a std::regex
-/// with no guard, and the exception used to cross the bridge as terminate.
+/// first four values), and a UDIM-like name that is hostile to regex is
+/// answered rather than aborted on. OpenImageIO compiles the tile pattern
+/// into a std::regex with no guard, and the exception used to cross the
+/// bridge as terminate.
+///
+/// Whether such a name is malformed at all depends on the library's
+/// escaping, so the second half asks the library rather than a version
+/// number: see `common::escapes_udim_metacharacters`.
 #[test]
-fn missing_fills_are_exact_and_malformed_patterns_are_errors() {
+fn missing_fills_are_exact_and_regex_hostile_names_answer() {
     let scratch = ScratchDir::new("seventhtex");
     let textures = TextureSystem::new().unwrap();
     let derivatives = Derivatives::uniform(0.01);
@@ -890,14 +895,15 @@ fn missing_fills_are_exact_and_malformed_patterns_are_errors() {
         .unwrap();
     assert_eq!(wide.to_vec(), color, "the missing fill is exact past four");
 
-    // A name that becomes invalid regex after OpenImageIO's partial
-    // escaping: every path that touches it answers instead of aborting.
-    let malformed = scratch.file("+<UDIM>.exr");
-    assert!(textures.handle(&malformed).is_err());
+    // A basename one regex metacharacter away from compiling. Every path
+    // that touches it answers instead of aborting, on both libraries; what
+    // the answer is depends on the escaping.
+    let hostile = scratch.file("+<UDIM>.exr");
+    assert!(textures.handle(&hostile).is_err());
     let mut rgb = [0.0_f32; 3];
     assert!(textures
         .texture(
-            &malformed,
+            &hostile,
             &TextureOptions::default(),
             0.5,
             0.5,
@@ -905,17 +911,41 @@ fn missing_fills_are_exact_and_malformed_patterns_are_errors() {
             &mut rgb
         )
         .is_err());
-    // Even with a missing color it is refused: a malformed pattern is a
-    // typo to surface, not a lost file to paper over.
-    let error = textures
-        .texture(&malformed, &options, 0.5, 0.5, derivatives, &mut wide)
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("tile pattern"),
-        "unexpected error: {error}"
-    );
-    assert!(!textures.is_udim(&malformed).unwrap());
-    assert_eq!(textures.resolve_udim(&malformed, 0.5, 0.5).unwrap(), None);
-    let inventory = textures.inventory_udim(&malformed).unwrap();
+
+    // The lookup that separates the two libraries, asked of a cleared
+    // buffer so the exact fill above cannot stand in for this one.
+    wide = [0.0_f32; 6];
+    let fill = textures.texture(&hostile, &options, 0.5, 0.5, derivatives, &mut wide);
+    if common::escapes_udim_metacharacters() {
+        // The name compiles, so it is an ordinary pattern whose tile set
+        // is empty on disk, and filling the missing color is what asking
+        // for one means.
+        fill.unwrap();
+        assert_eq!(wide.to_vec(), color, "an empty tile set takes the fill");
+        // No tile matched, so the file is not a UDIM set (`is_udim()` reads
+        // `m_udim_nutiles != 0`), and OpenImageIO returns a name that is
+        // not a UDIM set unchanged: there is nothing to resolve.
+        assert_eq!(
+            textures
+                .resolve_udim(&hostile, 0.5, 0.5)
+                .unwrap()
+                .as_deref(),
+            Some(hostile.as_path())
+        );
+    } else {
+        // The name cannot compile, so the shim refuses it even with a
+        // missing color: a typo is to surface, not to paper over.
+        let error = fill.unwrap_err();
+        assert!(
+            error.to_string().contains("tile pattern"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(textures.resolve_udim(&hostile, 0.5, 0.5).unwrap(), None);
+    }
+
+    // The rest agrees on both: the name is no UDIM set and inventories no
+    // tiles.
+    assert!(!textures.is_udim(&hostile).unwrap());
+    let inventory = textures.inventory_udim(&hostile).unwrap();
     assert_eq!(inventory.tiles.len(), 0);
 }

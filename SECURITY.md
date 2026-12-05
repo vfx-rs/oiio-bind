@@ -63,24 +63,36 @@ is reachable from this crate, it is guarded here and reported upstream:
 
 | upstream | what | state |
 |---|---|---|
-| [#5400](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5400) | `read_image` with an `image_span` transposed x and y on tiled files | released |
-| [#5638](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5638) | the colour engine wrote `0.5 + 10 * src` into channels past the fourth | fixed, on the 3.2 line |
-| [#5645](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5645) | `ImageBufAlgo::max` reads past the narrower input | fixed, on the 3.2 line |
-| [#5648](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5648) | `make_kernel("binomial", ...)` indexes its tap arrays past their allocation for even or fractional extents | fixed, on the 3.2 line |
-| [#5649](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5649) | a deep `paste` wraps into the next scanline instead of clipping, and drops `chbegin` | fixed, on the 3.2 line |
-| [#5660](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5660) | a UDIM pattern holding a regex metacharacter threw out of the `ImageCache`, matched nothing, or matched the wrong file | fixed on the development line |
-| [#5662](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5662) | `get_image_info` returned true after copying an uninitialised buffer, for a UDIM set with no readable tile | fixed on the development line |
-| [#5661](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5661) | operations take their channel range from the destination and index the source with it unchecked | fix open in [#5664](https://github.com/AcademySoftwareFoundation/OpenImageIO/pull/5664) |
+| [#5400](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5400) | `read_image` with an `image_span` transposed x and y on tiled files || 3.2.1.1 and 3.1.18.1 |
+| [#5638](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5638) | the colour engine wrote `0.5 + 10 * src` into channels past the fourth || 3.2.3.0 |
+| [#5645](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5645) | `ImageBufAlgo::max` reads past the narrower input || 3.2.3.0 and 3.1.20.0 |
+| [#5648](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5648) | `make_kernel("binomial", ...)` indexes its tap arrays past their allocation for even or fractional extents || 3.2.3.0 |
+| [#5649](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5649) | a deep `paste` wraps into the next scanline instead of clipping, and drops `chbegin` || 3.2.3.0 |
+| [#5660](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5660) | a UDIM pattern holding a regex metacharacter threw out of the `ImageCache`, matched nothing, or matched the wrong file || 3.2.3.0 |
+| [#5662](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5662) | `get_image_info` returned true after copying an uninitialised buffer, for a UDIM set with no readable tile || 3.2.3.0 |
+| [#5661](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5661) | operations take their channel range from the destination and index the source with it unchecked || 3.2.3.0 |
 
-The state column distinguishes three things, because only the first of them
-changes what an installed library does. "Released" means a published version
-carries the fix. "Fixed, on the 3.2 line" means it is merged and cherry-picked
-to the branch the 3.2 patch releases are cut from, but no tag carries it yet:
-as of 2026-11-14 the newest releases are 3.2.2.0 of 2026-10-28 and 3.1.19.0 of
-2026-10-27, and every fix above except #5400 postdates both. "Fixed on the
-development line" means merged to `main` only. Each guard here is retired
-against the first release that carries its fix, read from the file at that tag,
-so a guard outlives the merge that makes it unnecessary.
+The state column names the first release carrying the fix, because that is
+what changes an installed library. All eight are now released: #5400's in
+3.2.1.1 and 3.1.18.1 of 2026-10-02, and the other seven in 3.2.3.0, tagged
+2026-11-30, of which only #5645 is also on the 3.1 line. Each entry was read
+from the commits between consecutive tags rather than from a version number,
+because these fixes reached the release branches as cherry-picks: the ancestry
+of the `main` commit says nothing about which tag carries its content.
+
+Each guard here is retired against the first release that carries its fix, so a
+guard outlives the merge that makes it unnecessary. A version threshold is not
+always the way to do that. `OIIO_MAKE_VERSION` carries no tweak field, so a fix
+that first ships in a tweak release cannot be written as one at all; and `main`
+was relabelled 3.3.0.0 before any of these fixes merged, so a development build
+reports a higher version than the release that carries them while lacking them.
+Where either applies the guard retires by probing the library's behaviour
+instead: `common::escapes_udim_metacharacters` in the test suite is the worked
+example, and the shims' own `malformed_udim_pattern` is the same idea in C++.
+
+The crate is tested against 3.2.3.0 and passes. The guards it no longer needs
+refuse calls that library would now handle correctly, which is strictness
+rather than a wrong answer; retiring them is a separate change.
 
 A defect that is only reachable by calling OpenImageIO directly, not through
 this crate, is an upstream matter rather than a vulnerability here.

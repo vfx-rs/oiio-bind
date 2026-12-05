@@ -126,6 +126,30 @@ jobs:
       # 3.1.14 predates the 3.1.16 Targa thumbnail fix (#5236) and 3.2.1.2
       # follows it, so between them they exercise both branches of the
       # version-dependent assertion in tests/imagecache_info_test.rs.
+      #
+      # 3.2.3.0 is here because it is the first release to fix the defects
+      # this crate guards against. All seven reported from this binding
+      # (#5638, #5645, #5648, #5649, #5660, #5661, #5662) are fixed in it,
+      # established from the commits between the v3.2.2.0 and v3.2.3.0 tags
+      # rather than from a version number, because these reached the release
+      # branch as cherry-picks and ancestry of a `main` commit proves
+      # nothing. Every other job runs a library where all of those guards
+      # are still needed, so until this row existed no guard had ever been
+      # observed against a library that no longer needs one. The version
+      # predicates in oiio-sys/src/ffi_version.h are a separate matter: four
+      # of the five are still set to a sentinel and three have no readers at
+      # all, so none of them changes what this row does either. Linux only:
+      # the question this answers is which library version behaves
+      # differently, not which platform, and the macOS pool is already the
+      # flakiest part of this matrix.
+      #
+      # The suite passes on it. The guards that are now unnecessary are
+      # stricter than the library rather than wrong, so they fail nothing;
+      # the two tests that pinned the old UDIM behaviour ask the library
+      # instead of a version, in common::escapes_udim_metacharacters.
+      # conda-forge has no 3.1.20.0, so the 3.1 line cannot be covered the
+      # same way; 3.1.14.1 stands in for it, and the guards are still
+      # correct there.
       matrix:
         include:
           - name: Linux x86_64
@@ -138,6 +162,11 @@ jobs:
             oiio: '3.2.1'
             oiio_exact: 3.2.1.2
             env_file: environment-3.2.yml
+          - name: Linux x86_64
+            os: ubuntu-24.04
+            oiio: '3.2.3'
+            oiio_exact: 3.2.3.0
+            env_file: environment-3.2.3.yml
           - name: macOS arm64
             os: macos-14
             oiio: '3.1.14'
@@ -240,8 +269,12 @@ jobs:
       # straight back to passing silently, which is the thing it exists to
       # stop. One fixture is exempt by name in the test file: a deep render
       # with a real ZBack channel, which no public corpus carries.
+      # Runs on 3.2.3 as well as 3.2.1, and the pair is the point: the guards
+      # these tests exercise are needed on 3.2.1 and several of them are
+      # unnecessary on 3.2.3, so running both is what shows which. Paying the
+      # corpus fetch twice is the cost of that comparison.
       - name: Run the guards against real images
-        if: runner.os == 'Linux' && matrix.oiio == '3.2.1'
+        if: runner.os == 'Linux' && (matrix.oiio == '3.2.1' || matrix.oiio == '3.2.3')
         shell: micromamba-shell {0}
         run: |
           set -euo pipefail

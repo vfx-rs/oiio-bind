@@ -272,20 +272,30 @@ fn udim_and_broken_file_queries_answer_honestly() {
     assert!(cache.thumbnail(&plain, 0).unwrap().is_none());
 }
 
-/// The cache side of the malformed-pattern barrier: a name OpenImageIO
-/// cannot compile into a tile regex is answered, never aborted on.
+/// The cache side of the regex barrier: a UDIM-like name is answered, never
+/// aborted on, whether or not OpenImageIO can compile it into a tile regex.
 #[test]
 fn malformed_udim_patterns_are_answered_not_aborted() {
     let scratch = ScratchDir::new("badpattern");
     let cache = ImageCache::new().unwrap();
-    let malformed = scratch.file("+<UDIM>.exr");
+    let hostile = scratch.file("+<UDIM>.exr");
 
-    assert!(!cache.is_udim(&malformed).unwrap());
-    assert!(!cache.exists(&malformed).unwrap());
-    assert!(cache.image_spec(&malformed).is_err());
+    if common::escapes_udim_metacharacters() {
+        // The name compiles, so it is a pattern with no tiles on disk,
+        // which OpenImageIO reports as an unreadable file. This query has
+        // to open a file to answer at all, which is why it diverges from
+        // `TextureSystem::is_udim`: that one reads the name alone and
+        // answers false on either library.
+        assert!(cache.is_udim(&hostile).is_err());
+    } else {
+        // The name cannot compile, and the shim stops it before
+        // `find_file` rather than let the regex throw leak a bin lock.
+        assert!(!cache.is_udim(&hostile).unwrap());
+    }
+    assert!(!cache.exists(&hostile).unwrap());
+    assert!(cache.image_spec(&hostile).is_err());
     assert!(
-        cache.thumbnail(&malformed, 0).is_err()
-            || cache.thumbnail(&malformed, 0).unwrap().is_none()
+        cache.thumbnail(&hostile, 0).is_err() || cache.thumbnail(&hostile, 0).unwrap().is_none()
     );
-    assert!(cache.subimage_count(&malformed).is_err());
+    assert!(cache.subimage_count(&hostile).is_err());
 }
