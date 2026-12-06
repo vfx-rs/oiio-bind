@@ -97,7 +97,8 @@ stands down only on a 3.2 release at or after the one carrying its fix, and a
 On 3.2.3.0 the guards for #5638, #5648 and #5661, and the `demosaic`
 negative-origin guard (fixed by PR #5680), stand down, so those calls answer as
 the library does; older libraries keep them. The guards for #5645
-and #5649 stay on every library.
+and #5649 stay on every library. The UDIM guards (#5660, #5662) ask the library
+what it does instead of comparing a version.
 
 A defect that is only reachable by calling OpenImageIO directly, not through
 this crate, is an upstream matter rather than a vulnerability here.

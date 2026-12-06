@@ -8,6 +8,9 @@ Support for OpenImageIO 3.2.3.0. `oiio::ImageInputIoError` is now deprecated;
 it has always been an alias of `oiio::Error`, so code that names it should
 name `Error` instead.
 
+The sections after the first come from a second pass over the library for
+arguments it mishandles.
+
 ### Guards that 3.2.3.0 makes unnecessary stand down there
 
 The fixes for #5638, #5648 and #5661, and PR #5680's fix for `demosaic` on a
@@ -21,6 +24,19 @@ library's own answer on one that does not.
 `fit` no longer refuses a pre-allocated destination with another channel
 count. It replaces its destination with one shaped like the source on every
 supported library, so the refusal guarded nothing.
+
+### UDIM lookups
+
+- A texture or environment lookup on a UDIM set with no readable tile takes
+  the missing colour, by name and by handle. Before 3.2.3.0 a lookup by
+  handle could proceed on a subimage count the library had not written.
+- On an unpopulated or unreadable tile of a UDIM set, a missing colour wider
+  than four channels fills every channel with its own value instead of
+  restarting at its first value every four channels, and one wider than the
+  tile's channels fills the channels past them with the colour instead of the
+  fill value.
+- An environment lookup on a readable UDIM set is refused, because the
+  environment path does not resolve tiles.
 
 ## 0.3.2 — 2026-11-06
 

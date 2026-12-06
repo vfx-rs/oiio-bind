@@ -499,11 +499,8 @@ pub struct TextureOptions {
     /// renderers use so one lost texture does not kill a frame. It needs
     /// one value per requested channel. Unset, missing textures are errors.
     ///
-    /// One caveat survives from OpenImageIO: when the *file* is missing the
-    /// fill is exact, but when an existing UDIM set's individual tile is
-    /// unpopulated, lookups wider than four channels receive the color's
-    /// first four values repeated — OpenImageIO fills per four-channel
-    /// chunk and never advances the color.
+    /// A texture lookup that lands on an unpopulated or unreadable tile of
+    /// a UDIM set is filled the same way, with every value of the color.
     pub missing_color: Option<Vec<f32>>,
 }
 
@@ -941,6 +938,12 @@ impl TextureSystem {
     /// channels past the file's take the options' fill value — supplied by
     /// this crate, since OpenImageIO zero-fills environment lookups instead
     /// of honouring the fill.
+    ///
+    /// A UDIM pattern is refused when any of its tiles can be read:
+    /// OpenImageIO resolves UDIM tiles only for texture lookups, so an
+    /// environment lookup on the set could only ever report it missing. A
+    /// set none of whose tiles can be read takes the missing color, like a
+    /// missing file.
     pub fn environment(
         &self,
         texture_path: &Path,

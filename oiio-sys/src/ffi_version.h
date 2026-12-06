@@ -185,70 +185,22 @@ library_handles_even_binomial_kernels()
     return released_on_3_2_from(3);
 }
 
-// `ImageCache::get_image_info` on a UDIM pattern whose every tile is unreadable
-// copied an uninitialised buffer to the caller and returned true.
+// Two defects need no predicate here because the shims ask the library what it
+// does instead, which decides correctly on every version without a threshold:
 //
-// Reported as
-// https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5662 and
-// fixed by PR #5667, which returns false with "No readable tiles for UDIM
-// file" and also adds a lowercase "udim" alias for the query.
+// - #5662, get_image_info on a UDIM set with no readable tile (fixed by PR
+//   #5667, SHIPPED in v3.2.3.0). Before the fix the aggregate answered true
+//   with an uninitialised count; after it, false, which is also its answer
+//   for readable tiles that disagree. ffi_texture.cpp's prepare_lookup asks
+//   the tiles themselves whether any can be read
+//   (LookupTarget::any_tile_readable), so the missing color answers for an
+//   unreadable set on both sides of the fix.
 //
-// STATE at 2026-11-14: MERGED to main the same day as cbdafcd37. NOT on
-// dev-3.2, dev-3.1 or release: the fix's own added string reads zero times in
-// src/libtexture/imagecache.cpp at all three. So it is on the development line
-// only, and the first release carrying it is likelier to be a 3.3 than a 3.2.
-//
-// A THRESHOLD IS THE WRONG LEVER FOR THIS ONE, and setting it is currently a
-// no-op because nothing reads it: ffi_texture.cpp does not include this header.
-// The missing-colour bypass lives in prepare_lookup (ffi_texture.cpp:123-202)
-// and has two arms of the same shape, the subimages probe at :159-162 and the
-// channels probe at :183-186. Both key on the defect, and
-// prepare_lookup feeds four entry points (texturesystem_texture at :229,
-// texturesystem_texture_by_handle at :261, texturesystem_environment at :301
-// and texturesystem_environment_by_handle at :337). On a fixed library the
-// all-unreadable case answers false where it used to answer true, so :158's
-// `!exists || (answered && subimages <= 0)` comes out false and control reaches
-// Prepared::Refused at :170 instead of the AnswerMissing arms at :232, :264,
-// :304 and :340. All four would return Err exactly where the fixed library
-// fills the missing colour correctly. This is the one divergence where the fix
-// makes the crate wrong rather than merely strict, and the shape of the repair
-// is a detection path, not a version compare, because the fixed library answers
-// false for the tiles-disagree case too.
-inline bool
-library_fails_udim_info_without_readable_tiles()
-{
-    return library_version() >= NOT_YET_IN_ANY_RELEASE;
-}
-
-// `Filesystem::filename_to_regex` left `+ ^ $ | \` unescaped, so a UDIM pattern
-// containing one either threw std::regex_error out of the ImageCache, deadlocking
-// the file-cache bin it was holding, or silently matched no tiles, or matched
-// the wrong file.
-//
-// Reported as
-// https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5660 and
-// fixed by PR #5665, which backslashes every ECMAScript metacharacter and wraps
-// the file-cache bin in a scope guard so the throw cannot leak the lock.
-//
-// STATE at 2026-11-14: MERGED to main the same day as e26b32344. NOT on
-// dev-3.2, dev-3.1 or release: the fix's own added comment reads zero times in
-// src/libutil/filesystem.cpp at all three.
-//
-// The crate's own UDIM guard does not need this predicate, because it probes
-// the linked library's filename_to_regex at runtime rather than hardcoding a
-// character set, so it retires itself when the fix lands. That is the better
-// pattern where it is available, and this header's threshold section says why.
-// Note what the probe covers, though: patterns that do not COMPILE. The other
-// half of the defect, a pattern that compiles and then silently matches no
-// tiles or the wrong file, is invisible to a probe that only asks whether a
-// regex throws. Retiring the probe also changes two assertions in
-// tests/texture_test.rs rather than one, because resolve_udim's None at :918
-// exists only while the probe fires.
-inline bool
-library_escapes_udim_metacharacters()
-{
-    return library_version() >= NOT_YET_IN_ANY_RELEASE;
-}
+// - #5660, filename_to_regex leaving `+ ^ $ | \` unescaped (fixed by PR #5665,
+//   SHIPPED in v3.2.3.0). ffi_pixel.h's malformed_udim_pattern compiles the
+//   name through the linked library and refuses only what fails, so it goes
+//   quiet on a fixed library by itself. A version threshold would have been
+//   a false positive on 3.3 development builds; see released_on_3_2_from.
 
 // `ImageBuf::nmiplevels()` returned 0 on the ImageInput branch, which is the
 // branch every buffer this crate opens takes, because init_spec filled

@@ -72,11 +72,9 @@ pub fn write_image<T: Pixel>(path: &Path, spec: &ImageSpec, pixels: &[T]) -> Res
 /// The question is only whether two real tiles behind such a name are
 /// found, and the library is the one thing that can answer it.
 ///
-/// `oiio-sys/src/ffi_version.h` declares a `library_escapes_udim_metacharacters`
-/// of its own, as a version threshold, and nothing reads it: the shims probe
-/// `filename_to_regex` directly instead, for the reason above. This helper
-/// agrees with that probe rather than with the threshold, because it asks the
-/// same question of the same library.
+/// The shims make the same choice: `malformed_udim_pattern` compiles the name
+/// through the linked library's `filename_to_regex` rather than compare a
+/// version, so this helper and that guard ask one question of one library.
 pub fn escapes_udim_metacharacters() -> bool {
     let scratch = ScratchDir::new("udimescape");
     let spec = ImageSpec::new(4, 4, 3, PixelFormat::F32).expect("the probe's spec");
