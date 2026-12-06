@@ -138,7 +138,10 @@ jobs:
       # observed against a library that no longer needs one. It is also the
       # only row where the fix predicates in oiio-sys/src/ffi_version.h (the
       # ones built on released_on_3_2_from) are true, so it is the only row
-      # that runs those guarded calls unguarded. Linux only:
+      # that runs those guarded calls unguarded.
+      # library_parse_string_aborts_on_blank works the other way: no release
+      # fixes that parse, so it is true on every 3.2 row and keeps the
+      # null-query guard on there. Linux only:
       # the question this answers is which library version behaves
       # differently, not which platform, and the macOS pool is already the
       # flakiest part of this matrix.

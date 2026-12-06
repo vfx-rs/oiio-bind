@@ -2,7 +2,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::image_spec::element_count;
-use crate::{path_to_utf8, pixel, sys, DeepImage, Error, ImageSpec, Pixel, Result, Roi};
+use crate::{
+    path_to_utf8, pixel, readable_path, readable_path_with_config, sys, DeepImage, Error,
+    ImageSpec, Pixel, Result, Roi,
+};
 
 /// An open image, either a file or a buffer in memory.
 ///
@@ -56,13 +59,13 @@ impl ImageInput {
     /// apply one, and each format documents its own. The hint spec's
     /// dimensions are ignored; only its attributes matter.
     pub fn from_path_with_config(image_path: &Path, config: &ImageSpec) -> Result<Self> {
-        let image_path_str = path_to_utf8(image_path)?;
         let native = config.to_sys()?;
         let Some(native) = native.as_ref() else {
             return Err(Error::InvalidImageSpec(
                 "OpenImageIO could not allocate the configuration hints".to_owned(),
             ));
         };
+        let image_path_str = readable_path_with_config(image_path, native)?;
         match sys::imageio::imageinput_open_with_config(image_path_str, native) {
             Ok(imageinput) if !imageinput.is_null() => Ok(Self {
                 inner: imageinput,
@@ -89,7 +92,7 @@ impl ImageInput {
 
     /// Open an image file.
     pub fn from_path(image_path: &Path) -> Result<Self> {
-        let image_path_str = path_to_utf8(image_path)?;
+        let image_path_str = readable_path(image_path)?;
 
         match sys::imageio::imageinput_open_without_config(image_path_str) {
             Ok(imageinput) if !imageinput.is_null() => Ok(Self {
@@ -142,6 +145,12 @@ impl ImageInput {
     /// # }
     /// ```
     pub fn from_memory(name_hint: &str, bytes: Vec<u8>) -> Result<Self> {
+        // OpenImageIO opens the hint as a name before it looks at the bytes,
+        // so a null-reader query in it is parsed; see `crate::readable_path`.
+        let refusal = sys::imageio::null_query_refusal(name_hint);
+        if !refusal.is_empty() {
+            return Err(Self::memory_error(name_hint, refusal));
+        }
         // The proxy borrows the buffer, so `bytes` must outlive it. Moving the
         // Vec afterwards moves only its header, never the heap allocation the
         // proxy points at.
@@ -1407,7 +1416,7 @@ impl ImageOutput {
     }
 
     fn open_native(
-        output: std::pin::Pin<&mut sys::imageio::ImageOutput>,
+        mut output: std::pin::Pin<&mut sys::imageio::ImageOutput>,
         path: &str,
         spec: &cxx::UniquePtr<sys::imageio::ImageSpec>,
         mode: sys::imageio::OpenMode,
@@ -1415,10 +1424,10 @@ impl ImageOutput {
         let Some(native_spec) = spec.as_ref() else {
             return Err("OpenImageIO could not allocate an image specification".to_owned());
         };
-        if sys::imageio::imageoutput_open(output, path, native_spec, mode) {
+        if sys::imageio::imageoutput_open(output.as_mut(), path, native_spec, mode) {
             Ok(())
         } else {
-            Err(String::new())
+            Err(sys::imageio::imageoutput_geterror(&output, true))
         }
     }
 
@@ -1487,10 +1496,28 @@ impl ImageOutput {
 
     fn check(&mut self, operation: &'static str, succeeded: bool) -> Result<()> {
         if succeeded {
-            Ok(())
+            self.reject_unreported_failure(operation)
         } else {
             Err(self.take_error(operation))
         }
+    }
+
+    /// Turn a JPEG-2000 encode that failed behind a success into an error.
+    ///
+    /// OpenImageIO's JPEG-2000 writer encodes when the last scanline arrives
+    /// (at close for a tiled spec) and returns true whatever the encoder
+    /// said (jpeg2000output.cpp:331-334 and :352-396 at v3.2.3.0). Each
+    /// failure that gets as far as a codec records a message first (:431-448
+    /// and the OpenJPEG error callback at :148-154), and every error the
+    /// crate reports is taken with the clear flag, so a message still
+    /// pending after a call that succeeded was recorded by that call's
+    /// encode. The one failure that records nothing, a file name with no
+    /// codec, is refused when the writer opens (ffi_jpeg2000_guard.h).
+    pub(crate) fn reject_unreported_failure(&mut self, operation: &'static str) -> Result<()> {
+        if self.format_name() == "jpeg2000" && sys::imageio::imageoutput_has_error(self.inner()) {
+            return Err(self.take_error(operation));
+        }
+        Ok(())
     }
 
     fn inner(&self) -> &sys::imageio::ImageOutput {
@@ -1611,9 +1638,7 @@ impl ImageOutput {
             let in_ptr = input.native_mut().get_unchecked_mut() as *mut sys::imageio::ImageInput;
             sys::imageio::imageoutput_copy_image(self.inner_mut(), in_ptr)
         };
-        if !succeeded {
-            return Err(self.take_error(OPERATION));
-        }
+        self.check(OPERATION, succeeded)?;
         // The whole subimage is written; the cursor keeps write_scanlines
         // and write_to honest about it.
         self.mark_whole_subimage_written();

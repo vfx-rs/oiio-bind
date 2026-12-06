@@ -262,6 +262,13 @@ imageinput_open_with_config(const rust::Str filename, const ImageSpec& config);
 std::unique_ptr<ImageInput>
 imageinput_open_without_config(const rust::Str filename);
 
+rust::String
+null_query_refusal(const rust::Str filename);
+
+rust::String
+null_query_refusal_with_config(const rust::Str filename,
+                               const ImageSpec& config);
+
 std::unique_ptr<ImageInput>
 imageinput_create_with_config(const rust::Str filename, bool do_open,
                               const ImageSpec& config,

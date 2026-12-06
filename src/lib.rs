@@ -164,3 +164,48 @@ pub(crate) fn path_to_utf8(path: &std::path::Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| Error::NonUtf8Path(path.to_path_buf()))
 }
+
+/// `path_to_utf8` for a name OpenImageIO will open for reading.
+///
+/// A name that does not exist and carries a query, such as
+/// `probe.null?note=hello`, is read by OpenImageIO's null reader, and on 3.2
+/// a query value made only of blanks ends the process inside the library
+/// (`oiio-sys/src/ffi_null_query_guard.h`). Every reader the crate reaches by
+/// name goes there, so every by-name open that can reach it asks this first.
+/// Writers do not: they never parse the query.
+pub(crate) fn readable_path(path: &std::path::Path) -> Result<&str> {
+    let name = path_to_utf8(path)?;
+    // The null reader parses only what follows a `?`, so an ordinary name
+    // skips the call into C++ that every lookup would otherwise make.
+    if name.contains('?') {
+        refuse_unreadable_name(path, sys::imageio::null_query_refusal(name))?;
+    }
+    Ok(name)
+}
+
+/// [`readable_path`] for an open with configuration hints, whose
+/// `null:force` widens the names the null reader takes.
+pub(crate) fn readable_path_with_config<'a>(
+    path: &'a std::path::Path,
+    config: &sys::imageio::ImageSpec,
+) -> Result<&'a str> {
+    let name = path_to_utf8(path)?;
+    if name.contains('?') {
+        refuse_unreadable_name(
+            path,
+            sys::imageio::null_query_refusal_with_config(name, config),
+        )?;
+    }
+    Ok(name)
+}
+
+fn refuse_unreadable_name(path: &std::path::Path, refusal: String) -> Result<()> {
+    if refusal.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::OpenImage {
+            path: path.to_path_buf(),
+            message: refusal,
+        })
+    }
+}

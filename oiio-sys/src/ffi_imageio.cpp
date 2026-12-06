@@ -1,11 +1,17 @@
 #include "ffi_imageio.h"
+#include "ffi_jpeg2000_guard.h"
+#include "ffi_null_query_guard.h"
 #include "ffi_pixel.h"
+#include "ffi_version.h"
 #include "oiio-sys/src/imageio.rs.h"
 #include <OpenImageIO/imageio.h>
 #include <OpenImageIO/string_view.h>
+#include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <stdio.h>
 
@@ -584,6 +590,33 @@ imageinput_open_without_config(const rust::Str filename)
     return image_input;
 }
 
+// Why OpenImageIO cannot be asked to read `filename`, or an empty string when
+// it can. The safe crate asks this before every call that hands a name to a
+// reader: ImageInput, ImageBuf, the ImageCache and TextureSystem lookups that
+// open a file, and make_texture's input. A name whose null-reader query holds
+// a blank string value would end the process inside Strutil::parse_string;
+// see ffi_null_query_guard.h and library_parse_string_aborts_on_blank.
+rust::String
+null_query_refusal(const rust::Str filename)
+{
+    if (!detail::library_parse_string_aborts_on_blank())
+        return rust::String();
+    return rust::String::lossy(
+        null_query_guard::null_reader_refusal(std::string(filename), nullptr));
+}
+
+// The same, for ImageInput::open with a configuration hint, whose
+// "null:force" lets the null reader take a name it would otherwise refuse.
+rust::String
+null_query_refusal_with_config(const rust::Str filename,
+                               const ImageSpec& config)
+{
+    if (!detail::library_parse_string_aborts_on_blank())
+        return rust::String();
+    return rust::String::lossy(
+        null_query_guard::null_reader_refusal(std::string(filename), &config));
+}
+
 std::unique_ptr<ImageInput>
 imageinput_create_with_config(const rust::Str filename, bool do_open,
                               const ImageSpec& config,
@@ -1040,11 +1073,38 @@ imageoutput_supports(const ImageOutput& imageoutput, const rust::Str feature)
         OIIO::string_view(feature.data(), feature.size()));
 }
 
+// The JPEG-2000 writer opens a file whose name gives OpenJPEG no codec and
+// then reports success for every write and for close, leaving no image in
+// the file (see ffi_jpeg2000_guard.h). Refuse that open with the reason.
+static bool
+refuse_jpeg2000_open(ImageOutput& imageoutput, const std::string& filename,
+                     const ImageSpec& spec)
+{
+    if (std::string_view(imageoutput.format_name()) != "jpeg2000")
+        return false;
+    if (spec.tile_width > 0 && !detail::library_writes_tiled_jpeg2000()) {
+        imageoutput.errorfmt(
+            "JPEG-2000 refuses a tiled spec: this OpenImageIO closes a tiled "
+            "JPEG-2000 file without encoding it and reports success; write "
+            "it as scanlines, or use OpenImageIO 3.2.3 or later");
+        return true;
+    }
+    const std::string reason = oiio::jpeg2000_guard::refusal(filename, spec,
+                                                             false);
+    if (reason.empty())
+        return false;
+    imageoutput.errorfmt("{}", reason);
+    return true;
+}
+
 bool
 imageoutput_open(ImageOutput& imageoutput, const rust::Str filename,
                  const ImageSpec& newspec, OpenMode mode)
 {
-    return imageoutput.open(std::string(filename), newspec, mode);
+    const std::string c_filename(filename);
+    if (refuse_jpeg2000_open(imageoutput, c_filename, newspec))
+        return false;
+    return imageoutput.open(c_filename, newspec, mode);
 }
 
 bool
@@ -1052,7 +1112,11 @@ imageoutput_open_multi_subimage(ImageOutput& imageoutput,
                                 const rust::Str filename, int subimages,
                                 const ImageSpec* specs)
 {
-    return imageoutput.open(std::string(filename), subimages, specs);
+    const std::string c_filename(filename);
+    if (subimages > 0 && specs
+        && refuse_jpeg2000_open(imageoutput, c_filename, specs[0]))
+        return false;
+    return imageoutput.open(c_filename, subimages, specs);
 }
 
 bool
@@ -1065,8 +1129,11 @@ imageoutput_open_specs(ImageOutput& imageoutput, const rust::Str filename,
         imageoutput.errorfmt("invalid subimage count for a multi-part write");
         return false;
     }
-    return imageoutput.open(std::string(filename),
-                            static_cast<int>(specs.size()), specs.data());
+    const std::string c_filename(filename);
+    if (refuse_jpeg2000_open(imageoutput, c_filename, specs.front()))
+        return false;
+    return imageoutput.open(c_filename, static_cast<int>(specs.size()),
+                            specs.data());
 }
 
 const ImageSpec&
@@ -1322,9 +1389,149 @@ imageoutput_set_thumbnail(ImageOutput& imageoutput, const ImageBuf& thumb)
     return imageoutput.set_thumbnail(thumb);
 }
 
+// ImageOutput::copy_image hands the reader's pixels over in the file's native
+// per-channel layout, format TypeDesc::UNKNOWN, whenever the writer supports
+// "channelformats" and the reader reports per-channel formats
+// (imageoutput.cpp:793-807 at v3.2.3.0). Two shapes of that write wrong
+// pixels and report success; both are copied here another way, and every
+// other copy is left to OpenImageIO.
+//
+// The per-channel formats differ. Before 3.1.17.0 and 3.2.0.3 the native path
+// is taken anyway (v3.1.12.0 imageoutput.cpp:767), so the writer reads the
+// reader's bytes as its own layout. From those releases OpenImageIO reads in
+// the reader's single overall format instead (:807), which for an IFF with
+// depth is 8 or 16 bits and squeezes the float depth channel through it.
+// copy_converted reads every channel as float (double when a channel is a
+// 32- or 64-bit integer or a double), which holds each of them, and lets the
+// writer convert per channel. That reaches the writer's oiio:dither, if the
+// writer's spec asks for it, as the crate's own float writes do.
+//
+// The writer is tiled and leaves write_tiles to the base class. Of the writers
+// that support "channelformats" in 3.1 and 3.2 (OpenEXR, IFF, RLA), OpenEXR
+// has its own write_tiles and RLA has no tiles, so this is IFF, whose tiles
+// are always 64 x 64. write_image(UNKNOWN) goes through the base write_tiles
+// (:261-315), which passes a full tile with the whole image's row stride and
+// stages each partial edge tile in a buffer sized format.size() * nchannels
+// bytes per pixel, zero for UNKNOWN (:276), passed on with zero strides.
+// IffOutput::write_tile (iffoutput.cpp:355-395) hands either to
+// to_native_tile, which returns native data untouched only when it is packed
+// at the tile's own width (:500-517); otherwise the per-channel branch
+// converts from UNKNOWN, which fails, and the tile is written from its
+// scratch buffer (:533-549). copy_native_tiles packs each tile itself and
+// writes it, so the bytes arrive exactly as read.
+
+static bool
+copy_converted(ImageOutput& out, ImageInput& in)
+{
+    const ImageSpec& inspec = in.spec();
+    TypeDesc wide           = OIIO::TypeFloat;
+    for (int c = 0; c < inspec.nchannels; ++c) {
+        const TypeDesc f = inspec.channelformat(c);
+        if (f == OIIO::TypeDesc::DOUBLE || f.basetype == TypeDesc::INT32
+            || f.basetype == TypeDesc::UINT32 || f.basetype == TypeDesc::INT64
+            || f.basetype == TypeDesc::UINT64)
+            wide = OIIO::TypeDesc::DOUBLE;
+    }
+    const uint64_t values = uint64_t(inspec.image_pixels())
+                            * uint64_t(inspec.nchannels);
+    if (values == 0 || values > std::numeric_limits<size_t>::max() / wide.size()) {
+        out.errorfmt("copy_image: the image is too large to convert in memory");
+        return false;
+    }
+    std::unique_ptr<char[]> pixels(new (std::nothrow)
+                                       char[size_t(values) * wide.size()]);
+    if (!pixels) {
+        out.errorfmt("copy_image: could not allocate {} bytes to convert the "
+                     "image",
+                     values * wide.size());
+        return false;
+    }
+    if (!in.read_image(in.current_subimage(), in.current_miplevel(), 0,
+                       inspec.nchannels, wide, pixels.get())) {
+        out.errorfmt("{}", in.geterror());
+        return false;
+    }
+    return out.write_image(wide, pixels.get());
+}
+
+static bool
+copy_native_tiles(ImageOutput& out, ImageInput& in)
+{
+    const ImageSpec& spec   = out.spec();
+    const OIIO::stride_t pixel    = OIIO::stride_t(spec.pixel_bytes(true));
+    const OIIO::stride_t row      = pixel * spec.width;
+    const OIIO::stride_t plane    = row * spec.height;
+    const int tile_w        = spec.tile_width;
+    const int tile_h        = spec.tile_height;
+    const int tile_d        = std::max(1, spec.tile_depth);
+    const OIIO::imagesize_t bytes = spec.image_bytes(true);
+    const OIIO::imagesize_t tile_bytes = OIIO::imagesize_t(pixel) * OIIO::imagesize_t(tile_w)
+                                   * OIIO::imagesize_t(tile_h)
+                                   * OIIO::imagesize_t(tile_d);
+    if (bytes > std::numeric_limits<size_t>::max()
+        || tile_bytes > std::numeric_limits<size_t>::max()) {
+        out.errorfmt("copy_image: the image is too large to copy in memory");
+        return false;
+    }
+    std::unique_ptr<char[]> pixels(new (std::nothrow) char[size_t(bytes)]);
+    std::unique_ptr<char[]> tile(new (std::nothrow) char[size_t(tile_bytes)]);
+    if (!pixels || !tile) {
+        out.errorfmt("copy_image: could not allocate {} bytes to copy the "
+                     "image",
+                     bytes + tile_bytes);
+        return false;
+    }
+    if (!in.read_image(in.current_subimage(), in.current_miplevel(), 0,
+                       spec.nchannels, TypeDesc::UNKNOWN, pixels.get())) {
+        out.errorfmt("{}", in.geterror());
+        return false;
+    }
+    for (int z = 0; z < spec.depth; z += tile_d) {
+        for (int y = 0; y < spec.height; y += tile_h) {
+            for (int x = 0; x < spec.width; x += tile_w) {
+                const int w = std::min(tile_w, spec.width - x);
+                const int h = std::min(tile_h, spec.height - y);
+                const int d = std::min(tile_d, spec.depth - z);
+                // Zeroed as the base write_tiles zeroes its edge buffer.
+                std::memset(tile.get(), 0, size_t(tile_bytes));
+                OIIO::copy_image(spec.nchannels, w, h, d,
+                                 pixels.get() + z * plane + y * row
+                                     + x * pixel,
+                                 pixel, pixel, row, plane, tile.get(), pixel,
+                                 pixel * tile_w, pixel * tile_w * tile_h);
+                if (!out.write_tile(spec.x + x, spec.y + y, spec.z + z,
+                                    TypeDesc::UNKNOWN, tile.get(), pixel,
+                                    pixel * tile_w, pixel * tile_w * tile_h))
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool
 imageoutput_copy_image(ImageOutput& imageoutput, ImageInput* imageinput)
 {
+    if (!imageinput)
+        return imageoutput.copy_image(imageinput);
+    const ImageSpec& inspec  = imageinput->spec();
+    const ImageSpec& outspec = imageoutput.spec();
+    // Deep copies, copies without a native per-channel path, and the copies
+    // copy_image refuses or treats as empty stay with OpenImageIO, which
+    // decides them before choosing a path (:752-790).
+    if (inspec.deep || outspec.deep || inspec.channelformats.empty()
+        || !imageoutput.supports("channelformats")
+        || inspec.width != outspec.width || inspec.height != outspec.height
+        || inspec.depth != outspec.depth
+        || inspec.nchannels != outspec.nchannels || !outspec.image_bytes())
+        return imageoutput.copy_image(imageinput);
+
+    for (int c = 0; c < inspec.nchannels; ++c)
+        if (inspec.channelformat(c) != outspec.channelformat(c))
+            return copy_converted(imageoutput, *imageinput);
+    if (outspec.tile_width > 0
+        && std::string_view(imageoutput.format_name()) != "openexr")
+        return copy_native_tiles(imageoutput, *imageinput);
     return imageoutput.copy_image(imageinput);
 }
 

@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use crate::imageio::validate_buffer_len;
-use crate::{path_to_utf8, pixel, sys, Error, ImageSpec, Pixel, PixelFormat, Result, Roi};
+use crate::{
+    path_to_utf8, pixel, readable_path, sys, Error, ImageSpec, Pixel, PixelFormat, Result, Roi,
+};
 
 /// What a point read outside the data window answers with.
 ///
@@ -196,7 +198,7 @@ impl ImageBuf {
 
     /// Attach to one subimage and mip level of an image file.
     pub fn from_path_at(image_path: &Path, subimage: u32, mip_level: u32) -> Result<Self> {
-        let filename = path_to_utf8(image_path)?;
+        let filename = readable_path(image_path)?;
         let subimage = level_index(subimage)?;
         let mip_level = level_index(mip_level)?;
 
@@ -678,6 +680,14 @@ impl ImageBuf {
     }
 
     /// Write the image to a file in a chosen pixel format.
+    ///
+    /// The writer is opened and closed inside this call, so a format that
+    /// defers its encode to close and reports a failure only as a message
+    /// cannot be heard from here. JPEG-2000 is one: the failures that can be
+    /// known in advance (a file name OpenJPEG has no codec for, an image under
+    /// 32 pixels on a side) are refused, but an encode that fails for another
+    /// reason still reports success. Open an [`ImageOutput`](crate::ImageOutput)
+    /// and use [`ImageBuf::write_to`] where that error matters.
     pub fn write_as(&mut self, image_path: &Path, format: Option<PixelFormat>) -> Result<()> {
         let filename = path_to_utf8(image_path)?;
         let dtype = format.unwrap_or(PixelFormat::Other).to_sys();
@@ -788,6 +798,9 @@ impl ImageBuf {
         // ImageBuf::write transfers the writer's error into the buffer, so
         // the buffer's error state carries the message.
         self.check(OPERATION, succeeded)?;
+        // A JPEG-2000 encode that failed reports success and leaves its
+        // message on the writer instead.
+        output.reject_unreported_failure(OPERATION)?;
         output.mark_whole_subimage_written();
         Ok(())
     }

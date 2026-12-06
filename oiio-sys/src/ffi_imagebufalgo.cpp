@@ -1,5 +1,6 @@
 #include "ffi_imagebufalgo.h"
 #include "ffi_deep_guard.h"
+#include "ffi_null_query_guard.h"
 #include "ffi_version.h"
 #include "oiio-sys/src/imagebufalgo.rs.h"
 
@@ -3746,6 +3747,21 @@ imagebufalgo_make_texture_from_file(int32_t mode, const rust::Str filename,
     if (!to_texture_mode(mode, texture_mode)) {
         error = rust::String::lossy("unknown make_texture mode");
         return false;
+    }
+
+    // Update mode tokenises two command lines with Strutil::parse_string
+    // before deciding whether to rebuild, and on 3.2 that parse ends the
+    // process on trailing blanks (ffi_null_query_guard.h). The from-buffer
+    // shim above needs no such check: OpenImageIO compares only when it read
+    // the input from a file (maketexture.cpp:1185).
+    if (detail::library_parse_string_aborts_on_blank()) {
+        const std::string reason = null_query_guard::update_mode_refusal(
+            std::string(to_string_view(filename)),
+            std::string(to_string_view(outputfilename)), config);
+        if (!reason.empty()) {
+            error = rust::String::lossy(reason);
+            return false;
+        }
     }
 
     std::ostringstream printed;

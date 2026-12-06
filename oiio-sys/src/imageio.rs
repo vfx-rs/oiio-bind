@@ -181,6 +181,8 @@ mod ffi {
             config: &ImageSpec,
         ) -> Result<UniquePtr<ImageInput>>;
         pub fn imageinput_open_without_config(filename: &str) -> Result<UniquePtr<ImageInput>>;
+        pub fn null_query_refusal(filename: &str) -> String;
+        pub fn null_query_refusal_with_config(filename: &str, config: &ImageSpec) -> String;
         pub fn imageinput_create_with_config(
             filename: &str,
             do_open: bool,

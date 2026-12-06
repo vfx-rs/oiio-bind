@@ -819,3 +819,296 @@ fn is_valid_file_leaves_the_reader_usable() -> Result<()> {
     assert!(pixels.iter().all(|&v| v == 100), "the reader still reads");
     Ok(())
 }
+
+/// An IFF RGBAZ source: u8 colour plus the float depth channel IFF always
+/// stores, 100 x 70 so the image spans IFF's fixed 64-pixel tiles with a
+/// partial column and row. Depth is `1 + pixel index`, which no 8-bit
+/// detour can carry. Returns the values as read back from the file.
+fn write_iff_rgbaz(path: &Path) -> Result<Vec<f32>> {
+    let spec = ImageSpec::new(100, 70, 5, PixelFormat::U8)?
+        .with_channel_names(["R", "G", "B", "A", "Z"])?
+        .with_alpha_channel(Some(3))?
+        .with_z_channel(Some(4))?;
+    let values: Vec<f32> = (0..spec.element_count()?)
+        .map(|i| {
+            if i % 5 == 4 {
+                1.0 + (i / 5) as f32
+            } else {
+                (i % 251) as f32 / 255.0
+            }
+        })
+        .collect();
+    let mut output = ImageOutput::create(path, &spec)?;
+    output.write_image(&values)?;
+    output.close()?;
+    let (source_spec, stored): (ImageSpec, Vec<f32>) = read_back(path)?;
+    assert_eq!(
+        source_spec.channel_formats(),
+        Some(
+            &[
+                PixelFormat::U8,
+                PixelFormat::U8,
+                PixelFormat::U8,
+                PixelFormat::U8,
+                PixelFormat::F32
+            ][..]
+        ),
+        "IFF keeps depth as float beside 8-bit colour"
+    );
+    let off = values
+        .iter()
+        .zip(&stored)
+        .filter(|(a, b)| (*a - *b).abs() > 1.0e-6)
+        .count();
+    assert_eq!(off, 0, "the source holds what was written");
+    Ok(stored)
+}
+
+/// Copying an IFF that carries a depth channel into an IFF of the same
+/// layout. OpenImageIO takes its native per-channel path for this, which an
+/// IFF writer cannot accept unless each 64 x 64 tile arrives packed; before
+/// the shim staged the tiles itself every value of the copy came back 0.
+#[test]
+fn copy_image_from_carries_an_iff_depth_channel() -> Result<()> {
+    let scratch = ScratchDir::new("copy_iff_z");
+    let source = scratch.file("src.iff");
+    let expected = write_iff_rgbaz(&source)?;
+
+    let mut input = ImageInput::from_path(&source)?;
+    let copy = scratch.file("copy.iff");
+    let mut output = ImageOutput::create(&copy, &input.image_spec()?)?;
+    output.copy_image_from(&mut input)?;
+    output.close()?;
+    let (_, copied): (ImageSpec, Vec<f32>) = read_back(&copy)?;
+    let wrong = expected.iter().zip(&copied).filter(|(a, b)| a != b).count();
+    assert_eq!(wrong, 0, "{wrong} of {} values differ", expected.len());
+    Ok(())
+}
+
+/// Copying the same IFF into an OpenEXR file that stores the colour as half:
+/// the per-channel formats now differ, so the copy has to convert. It must
+/// convert each channel from what the file holds, not reinterpret the bytes,
+/// nor squeeze the float depth through the 8-bit overall format on the way.
+#[test]
+fn copy_image_from_converts_an_iff_depth_channel_into_an_exr() -> Result<()> {
+    let scratch = ScratchDir::new("copy_iff_exr");
+    let source = scratch.file("src.iff");
+    let expected = write_iff_rgbaz(&source)?;
+
+    let mut input = ImageInput::from_path(&source)?;
+    let half = PixelFormat::F16;
+    let formats = vec![half, half, half, half, PixelFormat::F32];
+    let exr_spec = input
+        .image_spec()?
+        .with_channel_formats(Some(formats.clone()))?;
+    let copy = scratch.file("copy.exr");
+    let mut output = ImageOutput::create(&copy, &exr_spec)?;
+    assert_eq!(output.spec().channel_formats(), Some(&formats[..]));
+    output.copy_image_from(&mut input)?;
+    output.close()?;
+    let (_, copied): (ImageSpec, Vec<f32>) = read_back(&copy)?;
+    // Half carries an 8-bit value to within 1/2048; depth is exact.
+    let wrong = expected
+        .iter()
+        .zip(&copied)
+        .filter(|(a, b)| (*a - *b).abs() > 1.0 / 1000.0)
+        .count();
+    assert_eq!(wrong, 0, "{wrong} of {} values differ", expected.len());
+    Ok(())
+}
+
+/// A per-channel EXR copied into a plain 16-bit IFF: the formats differ, so
+/// the pixels have to be converted, never handed over as raw half and float
+/// bytes.
+#[test]
+fn copy_image_from_converts_a_per_channel_exr_into_an_iff() -> Result<()> {
+    let scratch = ScratchDir::new("copy_exr_iff");
+    let (width, height) = (100_u32, 70_u32);
+    let spec =
+        ImageSpec::new(width, height, 3, PixelFormat::F16)?.with_channel_formats(Some(vec![
+            PixelFormat::F16,
+            PixelFormat::F32,
+            PixelFormat::F16,
+        ]))?;
+    let source = scratch.file("src.exr");
+    let values: Vec<f32> = (0..spec.element_count()?)
+        .map(|i| (i % 251) as f32 / 250.0)
+        .collect();
+    let mut output = ImageOutput::create(&source, &spec)?;
+    output.write_image(&values)?;
+    output.close()?;
+    let (_, expected): (ImageSpec, Vec<f32>) = read_back(&source)?;
+
+    let mut input = ImageInput::from_path(&source)?;
+    let copy = scratch.file("copy.iff");
+    let mut output =
+        ImageOutput::create(&copy, &ImageSpec::new(width, height, 3, PixelFormat::U16)?)?;
+    output.copy_image_from(&mut input)?;
+    output.close()?;
+    let (_, copied): (ImageSpec, Vec<f32>) = read_back(&copy)?;
+    let wrong = expected
+        .iter()
+        .zip(&copied)
+        .filter(|(a, b)| (*a - *b).abs() > 1.0 / 1000.0)
+        .count();
+    assert_eq!(wrong, 0, "{wrong} of {} values differ", expected.len());
+    Ok(())
+}
+
+/// OpenImageIO's JPEG-2000 writer drops the result of the OpenJPEG encode
+/// and reports success, leaving a file with no codestream. Every way the
+/// crate writes such a file must say so instead, and the sizes and names
+/// that do encode must keep working. Each case is recorded rather than
+/// asserted on the spot, so a failure lists every route that misreports.
+#[test]
+fn a_jpeg2000_encode_failure_is_an_error() -> Result<()> {
+    let scratch = ScratchDir::new("jp2fail");
+    let mut misreported = Vec::new();
+    let mut expect_err = |case: &str, result: Result<()>, needle: &str| match result {
+        Ok(()) => misreported.push(format!("{case}: Ok")),
+        Err(error) if !error.to_string().contains(needle) => {
+            misreported.push(format!("{case}: {error} (expected '{needle}')"))
+        }
+        Err(_) => {}
+    };
+    let small = ImageSpec::new(16, 16, 3, PixelFormat::U8)?;
+    let small_pixels = vec![128_u8; small.element_count()?];
+
+    // Not every build has the writer (vcpkg's port leaves OpenJPEG out by
+    // default). Without it every route fails at creation, which is the
+    // property this test is after; the rest needs the writer.
+    if !oiio::config::format_names()
+        .iter()
+        .any(|name| name == "jpeg2000")
+    {
+        assert!(ImageOutput::create(&scratch.file("none.jp2"), &small).is_err());
+        assert!(ImageOutput::to_memory("none.jp2", &small).is_err());
+        let mut buf = oiio::ImageBuf::new(&small)?;
+        buf.set_pixels(small.data_window()?, &small_pixels)?;
+        assert!(buf.write(&scratch.file("none_buf.jp2")).is_err());
+        return Ok(());
+    }
+
+    // Too small for OpenJPEG's six resolution levels, through write_image.
+    for name in ["small.jp2", "small.j2k"] {
+        let mut output = ImageOutput::create(&scratch.file(name), &small)?;
+        expect_err(name, output.write_image(&small_pixels), "resolutions");
+    }
+    // One side under 32 is enough.
+    let narrow = ImageSpec::new(64, 31, 1, PixelFormat::U16)?;
+    let mut output = ImageOutput::create(&scratch.file("narrow.jp2"), &narrow)?;
+    expect_err(
+        "64 x 31",
+        output.write_image(&vec![7_u16; narrow.element_count()?]),
+        "resolutions",
+    );
+
+    // A tiled spec is buffered until close, where the encode happens. Before
+    // 3.2.3 close() drops the buffered image and reports success, so the
+    // crate refuses a tiled spec there.
+    let tiled = small.clone().with_tile_size([16, 16, 1])?;
+    let tiled_write =
+        ImageOutput::create(&scratch.file("tiled.jp2"), &tiled).and_then(|mut output| {
+            output.write_tiles(0..16, 0..16, 0..1, &small_pixels)?;
+            output.close()
+        });
+    if common::released_on_3_2_from(3) {
+        expect_err("tiled, at close", tiled_write, "resolutions");
+    } else {
+        expect_err("tiled", tiled_write, "tiled");
+    }
+
+    // In memory, and through ImageBuf::write_to.
+    let mut output = ImageOutput::to_memory("small.jp2", &small)?;
+    expect_err(
+        "in memory",
+        output.write_image(&small_pixels),
+        "resolutions",
+    );
+    let mut buf = oiio::ImageBuf::new(&small)?;
+    buf.set_pixels(small.data_window()?, &small_pixels)?;
+    let mut output = ImageOutput::create(&scratch.file("write_to.jp2"), &small)?;
+    let wrote = buf.write_to(&mut output);
+    let closed = output.close();
+    expect_err("write_to then close", wrote.and(closed), "resolutions");
+
+    // ImageBuf::write has no writer to ask, so it is refused up front.
+    expect_err(
+        "ImageBuf::write 16 x 16",
+        buf.write(&scratch.file("small_buf.jp2")),
+        "32 pixels",
+    );
+
+    // A name the OpenJPEG encoder has no codec for: OpenImageIO picks the
+    // writer from the lower-cased extension but the codec from the exact
+    // one, and that failure records no message at all.
+    let ok_spec = ImageSpec::new(32, 32, 3, PixelFormat::U8)?;
+    let ok_pixels: Vec<u8> = (0..ok_spec.element_count()?)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let mut ok_buf = oiio::ImageBuf::new(&ok_spec)?;
+    ok_buf.set_pixels(ok_spec.data_window()?, &ok_pixels)?;
+    // Only a writer built with OpenJPH registers .jph at all; without it the
+    // name finds no writer, which is an error of another kind.
+    let htj2k = ok_spec.clone().with_attribute("compression", "htj2k");
+    let openjph = oiio::config::extension_names()
+        .iter()
+        .any(|extension| extension == "jph");
+    let names: &[&str] = if openjph {
+        &["UPPER.JP2", "upper.J2K", "plain.jph"]
+    } else {
+        &["UPPER.JP2", "upper.J2K"]
+    };
+    for &name in names {
+        let path = scratch.file(name);
+        let written = ImageOutput::create(&path, &ok_spec).and_then(|mut output| {
+            output.write_image(&ok_pixels)?;
+            output.close()
+        });
+        expect_err(name, written, "extension");
+        let buf_name = format!("ImageBuf::write {name}");
+        expect_err(
+            &buf_name,
+            ok_buf.write(&scratch.file(&format!("buf_{name}"))),
+            "extension",
+        );
+    }
+    assert!(
+        misreported.is_empty(),
+        "reported as success or unclear:\n{}",
+        misreported.join("\n")
+    );
+
+    // The controls: 32 x 32 encodes under every name that has a codec, and
+    // with OpenJPH .j2c does too, and .jph once HTJ2K is asked for. A tiled
+    // 32 x 32 encodes where the library writes tiled files at all.
+    let ok_tiled = ok_spec.clone().with_tile_size([16, 16, 1])?;
+    let mut controls = vec![("ok.jp2", &ok_spec), ("ok.j2k", &ok_spec)];
+    if openjph {
+        controls.extend([("ok.j2c", &ok_spec), ("ok.jph", &htj2k)]);
+    }
+    if common::released_on_3_2_from(3) {
+        controls.push(("ok_tiled.jp2", &ok_tiled));
+    }
+    for (name, spec) in controls {
+        let path = scratch.file(name);
+        let mut output = ImageOutput::create(&path, spec)?;
+        output.write_image(&ok_pixels)?;
+        output.close()?;
+        let (_, back): (ImageSpec, Vec<u8>) = read_back(&path)?;
+        assert_eq!(back, ok_pixels, "{name} round-trips losslessly");
+
+        if spec.attribute("compression").is_none() {
+            let buf_path = scratch.file(&format!("buf_{name}"));
+            ok_buf.write(&buf_path)?;
+            let (_, back): (ImageSpec, Vec<u8>) = read_back(&buf_path)?;
+            assert_eq!(back, ok_pixels, "ImageBuf::write {name}");
+        }
+    }
+    let bytes = ImageOutput::to_memory("ok.jp2", &ok_spec).and_then(|mut output| {
+        output.write_image(&ok_pixels)?;
+        output.close_into_bytes()
+    })?;
+    assert!(bytes.len() > 100, "an in-memory codestream");
+    Ok(())
+}

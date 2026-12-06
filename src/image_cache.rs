@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use crate::{
-    imageio::validate_buffer_len, path_to_utf8, pixel, sys, Error, ImageBuf, ImageSpec, Pixel,
-    PixelFormat, Result, Roi,
+    imageio::validate_buffer_len, path_to_utf8, pixel, readable_path, sys, Error, ImageBuf,
+    ImageSpec, Pixel, PixelFormat, Result, Roi,
 };
 
 /// A thread-safe OpenImageIO image cache.
@@ -46,7 +46,7 @@ impl ImageCache {
 
     /// Return the native base-level image specification.
     pub fn image_spec(&self, image_path: &Path) -> Result<ImageSpec> {
-        let filename = path_to_utf8(image_path)?;
+        let filename = readable_path(image_path)?;
         let mut error = String::new();
         let spec = self.with_cache(|cache| {
             sys::imagecache::imagecache_get_imagespec_copy_with_error(
@@ -63,7 +63,7 @@ impl ImageCache {
         subimage: u32,
         mip_level: u32,
     ) -> Result<ImageSpec> {
-        let filename = path_to_utf8(image_path)?;
+        let filename = readable_path(image_path)?;
         let subimage = level_index(subimage)?;
         let mip_level = level_index(mip_level)?;
         let mut error = String::new();
@@ -98,7 +98,7 @@ impl ImageCache {
         roi: Roi,
         pixels: &mut [T],
     ) -> Result<()> {
-        let filename = path_to_utf8(image_path)?;
+        let filename = readable_path(image_path)?;
         let subimage_index = level_index(subimage)?;
         let mip_level_index = level_index(mip_level)?;
         let spec = self.image_spec_at(image_path, subimage, mip_level)?;
@@ -138,7 +138,7 @@ impl ImageCache {
     /// The handle borrows this cache. Reads through it skip the file-name
     /// lookup, which is worth doing when one image is read many times.
     pub fn handle(&self, image_path: &Path) -> Result<ImageHandle<'_>> {
-        let filename = path_to_utf8(image_path)?;
+        let filename = readable_path(image_path)?;
         let inner = self.with_cache(|cache| {
             // SAFETY: a null per-thread pointer asks the cache to use its own
             // record, and a null options pointer requests the defaults.
@@ -197,7 +197,11 @@ impl ImageCache {
     /// resolves it to the tile that contains it. The tile holds the format
     /// the cache stores, which is the file's own for `uint8`, `uint16` and
     /// `half` files and `f32` for everything else; [`TileGuard::format`]
-    /// reports which. An edge tile may extend past the data window.
+    /// reports which. An edge tile may extend past the data window; such a
+    /// tile can be borrowed for its geometry, but [`TileGuard::pixels`]
+    /// refuses it, because the part past the window is padding no reader is
+    /// obliged to write. [`ImageCache::get_pixels_into`] reads the same
+    /// region with that part zeroed.
     ///
     /// The coordinate must lie inside the data window. OpenImageIO itself
     /// returns a tile for coordinates far outside the image — for a 32x32
@@ -212,7 +216,7 @@ impl ImageCache {
         origin: [i32; 3],
         channels: std::ops::Range<u32>,
     ) -> Result<TileGuard<'_>> {
-        let filename = path_to_utf8(image_path)?;
+        let filename = readable_path(image_path)?;
         let subimage_index = level_index(subimage)?;
         let mip_level_index = level_index(mip_level)?;
         if channels.start >= channels.end {
@@ -287,19 +291,47 @@ impl ImageCache {
         // everything except uint8, uint16 and half. `pixels` compares against
         // the second, so reporting the first would have named a type `pixels`
         // refuses for every uint32, int32 or double file.
+        //
+        // The pixel pointer is kept as well, and `pixels` never calls
+        // tile_pixels again. tile_pixels reads the format out of the file's
+        // subimage table with an unchecked index on every call
+        // (imagecache.cpp:3900 at v3.2.3.0, :3856 at v3.1.12.0), and that
+        // table can be emptied through `&self`: a failed reopen marks the
+        // file broken, which clears it (imagecache.cpp:789-793 and
+        // :1525-1533 at v3.2.3.0). The pointer itself is the tile's own
+        // buffer, which stays put while the tile is pinned, and only
+        // `invalidate` frees it, which needs `&mut self`.
         let mut tile_format = pixel::type_desc::<f32>();
-        // SAFETY: as above; `tile_format` is an out parameter and the returned
-        // pointer is not retained here.
-        let _ = self.with_cache(|cache| unsafe {
+        // SAFETY: as above; `tile_format` is an out parameter.
+        let data = self.with_cache(|cache| unsafe {
             sys::imagecache::imagecache_tile_pixels(cache, inner, &mut tile_format)
         });
-        Ok(TileGuard {
+        let guard = TileGuard {
             cache: self,
             inner,
+            data,
             element_count: tile_roi.element_count()?,
+            past_window: [
+                (tile_roi.x(), window_origin[0], dimensions[0]),
+                (tile_roi.y(), window_origin[1], dimensions[1]),
+                (tile_roi.z(), window_origin[2], dimensions[2]),
+            ]
+            .into_iter()
+            .any(|(range, start, size)| {
+                i64::from(range.start) < i64::from(start)
+                    || i64::from(range.end) > i64::from(start) + i64::from(size)
+            }),
             roi: tile_roi,
             format: PixelFormat::from_sys(&tile_format),
-        })
+        };
+        if guard.data.is_null() {
+            // Dropping the guard releases the tile.
+            return Err(Error::operation(
+                "borrow cached tile",
+                "OpenImageIO returned no pixel data for the tile".to_owned(),
+            ));
+        }
+        Ok(guard)
     }
 
     /// Invalidate one cached image. The next access will re-read it.
@@ -377,7 +409,10 @@ impl ImageCache {
     ///
     /// This is the one query that is not an error to ask of a missing or
     /// unreadable file — OpenImageIO answers it instead of complaining, so
-    /// probing a candidate path is cheap and quiet.
+    /// probing a candidate path is cheap and quiet. The exception is a name
+    /// the null reader would parse with a blank query value, such as
+    /// `x.null?note= `, which OpenImageIO 3.2 cannot read without ending
+    /// the process; that is an error on every query.
     pub fn exists(&self, image_path: &Path) -> Result<bool> {
         Ok(self
             .info_int(image_path, 0, 0, "exists", "query existence")?
@@ -488,6 +523,11 @@ impl ImageCache {
 
     /// The single color every pixel of the subimage holds, or `None` if the
     /// image is not constant (or was not marked constant by `maketx`).
+    ///
+    /// OpenImageIO reads the mark only from files whose `Software` tag
+    /// starts with "OpenImageIO" or "maketx". [`make_texture`](crate::make_texture)
+    /// stamps such a tag unless the configuration sets its own; see
+    /// [`TextureConfig::with_attribute`](crate::TextureConfig::with_attribute).
     pub fn constant_color(&self, image_path: &Path, subimage: u32) -> Result<Option<Vec<f32>>> {
         let spec = self.image_spec_at(image_path, subimage, 0)?;
         self.info_floats(
@@ -536,7 +576,7 @@ impl ImageCache {
                     .to_owned(),
             ));
         }
-        let filename = path_to_utf8(image_path)?;
+        let filename = readable_path(image_path)?;
         let subimage = level_index(subimage)?;
         let mut thumb = ImageBuf::empty()?;
         let (filled, error) = self.with_cache(|mut cache| {
@@ -719,7 +759,7 @@ impl ImageCache {
         data: *mut u8,
         operation: &'static str,
     ) -> Result<bool> {
-        let filename = path_to_utf8(image_path)?;
+        let filename = readable_path(image_path)?;
         let subimage = level_index(subimage)?;
         let mip_level = level_index(mip_level)?;
         let (filled, error) = self.with_cache(|mut cache| {
@@ -982,9 +1022,13 @@ impl std::fmt::Debug for ImageHandle<'_> {
 pub struct TileGuard<'cache> {
     cache: &'cache ImageCache,
     inner: *mut sys::imagecache::Tile,
+    /// The tile's pixel buffer, recorded at borrow time.
+    data: *const u8,
     roi: Roi,
     format: PixelFormat,
     element_count: usize,
+    /// Whether the tile reaches past the data window, into padding.
+    past_window: bool,
 }
 
 impl Drop for TileGuard<'_> {
@@ -1026,35 +1070,40 @@ impl TileGuard<'_> {
     /// covers
     /// [`TileGuard::roi`] and borrows the guard, so it cannot outlive the
     /// tile.
+    ///
+    /// A tile that reaches past the data window is refused. OpenImageIO
+    /// allocates tile buffers uninitialised (imagecache.cpp:1909 at
+    /// v3.2.3.0) and the readers fill only the part inside the window: the
+    /// OpenEXR reader copies only the clamped columns and rows, and an
+    /// autotiled scanline file fills only its own width. Lending the rest
+    /// would hand out uninitialised memory, and zeroing it in place would
+    /// race another guard reading the same tile.
     pub fn pixels<T: Pixel>(&self) -> Result<&[T]> {
-        let inner = self.inner;
-        let mut format = pixel::type_desc::<T>();
-        let data = self.cache.with_cache(|cache| {
-            // SAFETY: the tile is live, and `format` is an out parameter that
-            // reports the format actually stored.
-            unsafe { sys::imagecache::imagecache_tile_pixels(cache, inner, &mut format) }
-        });
-
-        let actual = PixelFormat::from_sys(&format);
-        if actual != T::FORMAT {
+        if self.format != T::FORMAT {
             return Err(Error::TilePixelFormat {
                 requested: T::FORMAT,
-                actual,
+                actual: self.format,
             });
         }
-        if data.is_null() {
+        if self.past_window {
             return Err(Error::operation(
                 "borrow tile pixels",
-                "OpenImageIO returned no pixel data for the tile".to_owned(),
+                "the tile reaches past the image's data window, where its padding is \
+                 uninitialised; read the region with ImageCache::get_pixels_into, which \
+                 zero-fills it"
+                    .to_owned(),
             ));
         }
 
-        // SAFETY: the format was just confirmed to be T's, the element count
-        // was computed from the region recorded when the tile was borrowed, and
-        // the slice borrows `self`, so it cannot outlive the tile it points
-        // into. Borrowing the guard also borrows the cache, which is what stops
-        // `invalidate` from running underneath this slice.
-        Ok(unsafe { std::slice::from_raw_parts(data.cast::<T>(), self.element_count) })
+        // SAFETY: the pointer is the tile's buffer, non-null by construction
+        // and pinned while the guard holds the tile. The format recorded with
+        // it was just confirmed to be T's, the element count was computed
+        // from the region recorded at the same time, and the whole region
+        // lies inside the data window, so every element was written by the
+        // reader. The slice borrows `self`, so it cannot outlive the tile it
+        // points into, and borrowing the guard also borrows the cache, which
+        // is what stops `invalidate` from running underneath this slice.
+        Ok(unsafe { std::slice::from_raw_parts(self.data.cast::<T>(), self.element_count) })
     }
 }
 

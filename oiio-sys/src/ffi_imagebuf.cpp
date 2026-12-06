@@ -1,4 +1,5 @@
 #include "ffi_imagebuf.h"
+#include "ffi_jpeg2000_guard.h"
 #include "ffi_pixel.h"
 #include "oiio-sys/src/imagebuf.rs.h"
 #include <OpenImageIO/imagebuf.h>
@@ -194,6 +195,35 @@ imagebuf_write(ImageBuf& imagebuf, rust::Str filename, TypeDesc dtype,
 {
     std::string_view c_filename(filename.data(), filename.size());
     std::string_view c_fileformat(fileformat.data(), fileformat.size());
+    // ImageBuf::write opens, writes and closes a writer of its own and
+    // returns what close() said (imagebuf.cpp:1850-1862 at v3.2.3.0; v3.1.12.0
+    // ignores close() altogether). A JPEG-2000 encode that fails reports
+    // success to it, and the message dies with that writer, so the failures
+    // that can be known in advance are refused here (ffi_jpeg2000_guard.h).
+    // The writer is found the way ImageBuf::write finds it: by the format,
+    // or by the file name when no format is given, and an empty file name
+    // means the buffer's own (imagebuf.cpp:1752-1758 at v3.2.3.0).
+    const std::string_view target = c_filename.empty()
+                                        ? std::string_view(imagebuf.name())
+                                        : c_filename;
+    const std::string_view lookup = c_fileformat.empty() ? target
+                                                         : c_fileformat;
+    if (!lookup.empty()) {
+        auto probe = ImageOutput::create(lookup);
+        if (!probe) {
+            // ImageBuf::write fails the same lookup and records the message
+            // itself; take this one so it is not reported twice.
+            OIIO::geterror(true);
+        } else if (std::string_view(probe->format_name()) == "jpeg2000") {
+            const std::string reason
+                = oiio::jpeg2000_guard::refusal(target, imagebuf.spec(),
+                                                true);
+            if (!reason.empty()) {
+                imagebuf.errorfmt("{}", reason);
+                return false;
+            }
+        }
+    }
     return imagebuf.write(c_filename, dtype, c_fileformat);
 }
 

@@ -80,6 +80,25 @@ result, and each has a test.
   cannot be read is an error in these operations rather than a crash.
 - `set_deep_sample_count` and `set_pixel_at` refuse an image whose z window
   leaves out the z = 0 plane they address.
+- `ImageOutput::copy_image_from` copies an image whose channels have
+  different formats, and copies into a tiled IFF file, without losing values.
+- A JPEG-2000 encode that fails is an error through `ImageOutput` and
+  `ImageBuf::write_to`, rather than a success over an empty file.
+  `ImageBuf::write` and `write_as` cannot see the writer's message, so they
+  refuse the failures that can be known in advance: a file name OpenJPEG has
+  no codec for, and an image under 32 pixels on a side. Before 3.2.3.0 a tiled
+  JPEG-2000 spec is refused, because those libraries close it without
+  encoding anything.
+- On 3.2, a name the null reader would parse with a blank query value, such
+  as `x.null?note= `, is an error rather than the end of the process, and so
+  is `make_texture` in update mode with a command line ending in a blank.
+- `ImageCache` reads zero the columns of an edge tile past the data window.
+  `TileGuard::pixels` refuses an edge tile, one that reaches past the data
+  window, as a whole, because the cache leaves its padding uninitialised;
+  `ImageCache::tile` still returns the guard, so its geometry and format
+  still answer, and `ImageCache::get_pixels_into` reads the region with the
+  padding zeroed. A held tile keeps the pointer it was lent.
+- `make_texture` keeps a caller's `Software` tag in any letter case.
 
 ## 0.3.2 — 2026-11-06
 

@@ -463,3 +463,84 @@ fn a_deep_file_is_refused_the_same_way_through_both_cache_paths() {
     ));
     assert!(pixels.iter().all(|value| *value == -1.0));
 }
+
+/// A borrowed tile keeps answering from what was recorded when it was
+/// borrowed, even after its file is torn down underneath it without
+/// `invalidate`.
+///
+/// With autotile off, the cache reads a scanline PNG as one whole-image
+/// tile and closes the file straight after (TIFF and OpenEXR files stay
+/// open, so they cannot take this path). A read of a different channel
+/// range is a different tile, so it reopens the file; when that open fails,
+/// OpenImageIO marks the file broken, which clears the file's subimage
+/// table. `tile_pixels` reads the tile's format out of that table with an
+/// unchecked index, so the guard must not ask it again.
+///
+/// A release OpenImageIO keeps the cleared table's bytes, so the stale read
+/// happens to return the right format and this passes without the guard
+/// too; the guard is what makes it pass on a hardened or checked build.
+/// The spec query below shows the teardown was reached.
+#[test]
+fn a_held_tile_survives_its_file_turning_unreadable() {
+    let scratch = ScratchDir::new("heldbroken");
+    let path = scratch.file("scan.png");
+    let spec = ImageSpec::new(32, 32, 3, PixelFormat::U8).unwrap();
+    let written: Vec<u8> = (0..32 * 32 * 3).map(|index| (index % 251) as u8).collect();
+    write_image(&path, &spec, &written).unwrap();
+
+    let cache = ImageCache::new().unwrap();
+    let tile = cache.tile(&path, 0, 0, [0, 0, 0], 0..1).unwrap();
+    assert_eq!(tile.roi().x(), 0..32, "the whole image is one tile");
+    assert_eq!(tile.roi().y(), 0..32);
+    let before = tile.pixels::<u8>().unwrap().to_vec();
+    assert_eq!(before.len(), 32 * 32);
+
+    std::fs::write(&path, b"not an image").expect("the cache closed the file");
+    let roi = Roi::new(0..1, 0..1, 0..1, 0..3).unwrap();
+    assert!(cache.get_pixels_into(&path, roi, &mut [0_u8; 3]).is_err());
+    assert!(
+        cache.image_spec_at(&path, 0, 0).is_err(),
+        "the failed reopen tore down the file's subimage table"
+    );
+
+    assert_eq!(tile.format(), PixelFormat::U8);
+    assert_eq!(tile.pixels::<u8>().unwrap(), &before[..]);
+    assert!(tile.pixels::<f32>().is_err());
+}
+
+/// The columns and rows of an edge tile past the data window are padding
+/// that no reader is obliged to write: the OpenEXR reader leaves them as the
+/// cache's uninitialised allocation. Lending them as `&[f32]` would hand
+/// safe code uninitialised memory, and zeroing them in place would race
+/// another guard reading the same tile, so an edge tile's pixels are
+/// refused. Its geometry still answers, and interior tiles still lend.
+#[test]
+fn an_edge_tile_does_not_lend_its_padding() {
+    let scratch = ScratchDir::new("edgetile");
+    let path = scratch.file("edge.exr");
+    let spec = ImageSpec::new(20, 20, 3, PixelFormat::F32)
+        .unwrap()
+        .with_tile_size([16, 16, 1])
+        .unwrap();
+    write_image(&path, &spec, &f32_ramp(spec.element_count().unwrap())).unwrap();
+    let cache = ImageCache::new().unwrap();
+
+    let interior = cache.tile(&path, 0, 0, [0, 0, 0], 0..3).unwrap();
+    assert_eq!(interior.pixels::<f32>().unwrap().len(), 16 * 16 * 3);
+
+    for origin in [[16, 0, 0], [0, 16, 0], [19, 19, 0]] {
+        let edge = cache.tile(&path, 0, 0, origin, 0..3).unwrap();
+        assert_eq!(edge.format(), PixelFormat::F32);
+        assert_eq!(edge.roi().x().end - edge.roi().x().start, 16);
+        let error = edge.pixels::<f32>().unwrap_err();
+        assert!(
+            error.to_string().contains("get_pixels_into"),
+            "the refusal names the alternative: {error}"
+        );
+    }
+
+    // A tile size that divides the image leaves no padding to refuse.
+    let (path, _, _) = tiled_fixture(&scratch, "whole.exr");
+    let edge = cache.tile(&path, 0, 0, [16, 16, 0], 0..3).unwrap();
+    assert!(edge.pixels::<f32>().is_ok());
+}

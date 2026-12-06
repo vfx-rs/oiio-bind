@@ -70,10 +70,12 @@ library_version()
 }
 
 // A threshold no release can reach, for a defect that is still open upstream or
-// whose fix is in an unmerged pull request. A predicate built on this is always
-// false, so the guard behind it always fires and behaviour is exactly what it
-// was before the predicate existed. Landing the fix is then a one-line edit:
-// replace this with the release that carries it.
+// whose fix is in an unmerged pull request. A comparison with it never retires
+// a guard: `>=` it is always false, so a fix predicate built on it stays false,
+// and `<` it is always true, so a defect predicate such as
+// library_parse_string_aborts_on_blank holds wherever its other conditions do.
+// When the fix ships, the predicate is rewritten on released_on_3_2_from with
+// the release that carries it, which keeps a 3.3 development build guarded.
 inline constexpr int NOT_YET_IN_ANY_RELEASE = OIIO_MAKE_VERSION(99, 0, 0);
 
 // Whether the loaded library is a 3.2 release at or after 3.2.`patch`.
@@ -243,6 +245,21 @@ library_copies_channels_past_the_fourth()
     return released_on_3_2_from(3);
 }
 
+// The JPEG-2000 writer emulates tiles by buffering the image and encoding it
+// at close(), but close() took a missing output stream to mean "already
+// closed", and the stream only exists once the last scanline has been
+// encoded. So a tiled JPEG-2000 file was closed with nothing written and
+// close() returned true.
+//
+// Fixed by PR #5611. SHIPPED in v3.2.3.0 as 63f89153c (main d1ca012b1), and
+// in no 3.1 release. Read in ffi_imageio.cpp's refuse_jpeg2000_open, which
+// refuses a tiled spec where this is false.
+inline bool
+library_writes_tiled_jpeg2000()
+{
+    return released_on_3_2_from(3);
+}
+
 // demosaic folded the pixel coordinate into a channel-map cell with arithmetic
 // that went negative for a data window left of or above the origin, and the
 // cell picks the decode routine, so a negative index was an indirect call
@@ -258,6 +275,38 @@ inline bool
 library_demosaics_negative_origins()
 {
     return released_on_3_2_from(3);
+}
+
+// Strutil::parse_string skips leading blanks into a copy, tests the original
+// for emptiness instead of the copy (strutil.cpp:1314 at v3.2.3.0), then
+// reads the copy's first character (:1316). Handed a non-empty view of nothing
+// but blanks, it calls front() on an empty string_view. 3.2 checks that call
+// with OIIO_CONTRACT_ASSERT (string_view.h:261), and a release build answers a
+// failed check by aborting the process. 3.1 has the same parse but a plain
+// m_chars[0] in front(), so it reads one byte past the view; inside the
+// library that byte is always its own string's terminator or closing quote,
+// and the parse returns false as documented.
+//
+// Every 3.2 tag from v3.2.0.0-dev through v3.2.3.0 has both halves, and main
+// still has the parse unchanged, so no release fixes it yet. A 3.3
+// development build reports 30300 and keeps the guards; it carries the same
+// code.
+//
+// Named for the parse, not for the contract check, because the check stays
+// when the parse is fixed. A 3.2 library built with OIIO_HARDENING=NONE
+// compiles the check out and would only have returned an empty value; that
+// cannot be seen at run time, so such a library is refused too.
+//
+// Read where it is used (ffi_imageio.cpp's two null_query_refusal shims and
+// the make_texture shim in ffi_imagebufalgo.cpp), never inside
+// ffi_null_query_guard.h. Both callers in the library reach the same
+// parse_string, but the null reader or maketx could stop handing it a blank
+// on their own, and each site then retires separately.
+inline bool
+library_parse_string_aborts_on_blank()
+{
+    return library_version() >= OIIO_MAKE_VERSION(3, 2, 0)
+           && library_version() < NOT_YET_IN_ANY_RELEASE;
 }
 
 }  // namespace oiio::detail

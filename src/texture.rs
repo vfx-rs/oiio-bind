@@ -9,7 +9,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{path_to_utf8, sys, AttributeValue, Error, ImageBuf, PixelFormat, Result};
+use crate::{
+    path_to_utf8, readable_path, sys, AttributeValue, Error, ImageBuf, PixelFormat, Result,
+};
 
 /// What happens to texture coordinates outside the unit square.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -302,6 +304,17 @@ impl TextureConfig {
     ///
     /// This is the escape hatch for the `maketx:` settings the methods above
     /// do not cover. Setting the same name twice keeps the last value.
+    ///
+    /// Attributes outside `maketx:` are copied into the texture's metadata.
+    /// One of them changes how the texture is read back: unless a
+    /// `Software` tag (in any case) is set here, the texture is stamped
+    /// `Software = "OpenImageIO oiio-bind"`, because OpenImageIO's image
+    /// cache trusts the `oiio:ConstantColor` and `oiio:AverageColor` this
+    /// writes only when `Software` starts with "OpenImageIO" or "maketx".
+    /// A tag of your own is kept as given; start it with one of those
+    /// prefixes, for example "OpenImageIO; MyStudio 1.0", or
+    /// [`ImageCache::constant_color`](crate::ImageCache::constant_color)
+    /// and its siblings answer `None` for the texture.
     pub fn with_attribute(
         mut self,
         name: impl Into<String>,
@@ -359,12 +372,19 @@ impl TextureConfig {
 
         // The image cache only honours a texture's `oiio:ConstantColor` and
         // `oiio:AverageColor` when the file's `Software` tag starts with
-        // "OpenImageIO" or "maketx". The maketx and oiiotool executables
+        // "OpenImageIO" or "maketx" (imagecache.cpp:499-501 at v3.2.3.0,
+        // :490-491 at v3.1.12.0). The maketx and oiiotool executables
         // stamp one; the library call these wrappers use does not, so
         // API-made textures would silently lose their constant-color
-        // metadata. Stamp it here
-        // unless the caller chose their own.
-        if !self.attributes.iter().any(|(name, _)| name == "Software") {
+        // metadata. Stamp it here unless the caller chose their own. The
+        // name is matched ignoring ASCII case because OpenImageIO matches
+        // attribute names that way: the stamp would replace a `software`
+        // tag rather than sit beside it.
+        if !self
+            .attributes
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("Software"))
+        {
             AttributeValue::from("OpenImageIO oiio-bind").write(pinned.as_mut(), "Software")?;
         }
 
@@ -391,7 +411,7 @@ pub fn make_texture(
     output_path: &Path,
     config: &TextureConfig,
 ) -> Result<()> {
-    let input = path_to_utf8(input_path)?;
+    let input = readable_path(input_path)?;
     let output = path_to_utf8(output_path)?;
     let config = config.to_sys()?;
     let Some(config) = config.as_ref() else {
@@ -899,7 +919,7 @@ impl TextureSystem {
             ));
         }
         let missing_color = Self::validate_missing_color(options, result.len())?;
-        let filename = path_to_utf8(texture_path)?;
+        let filename = readable_path(texture_path)?;
         let options = options.to_sys()?;
 
         let mut error = String::new();
@@ -959,7 +979,7 @@ impl TextureSystem {
             ));
         }
         let missing_color = Self::validate_missing_color(options, result.len())?;
-        let filename = path_to_utf8(texture_path)?;
+        let filename = readable_path(texture_path)?;
         let options = options.to_sys()?;
 
         let mut error = String::new();
@@ -1007,7 +1027,7 @@ impl TextureSystem {
     /// made behaves like any lost texture — lookups error, or fill with
     /// [`TextureOptions::missing_color`] when one is set.
     pub fn handle(&self, texture_path: &Path) -> Result<TextureHandle<'_>> {
-        let filename = path_to_utf8(texture_path)?;
+        let filename = readable_path(texture_path)?;
         let inner = self.with_system(|system| {
             // SAFETY: the name is a plain string; the returned pointer is
             // owned by the texture system, not the caller.
@@ -1094,7 +1114,7 @@ impl TextureSystem {
 
     /// The texture's resolution, as the texture system sees it.
     pub fn resolution(&self, texture_path: &Path) -> Result<[u32; 2]> {
-        let filename = path_to_utf8(texture_path)?;
+        let filename = readable_path(texture_path)?;
         let mut resolution = [0_i32; 2];
         let succeeded = self.with_system(|system| {
             sys::texture::texturesystem_resolution(system, filename, &mut resolution)
