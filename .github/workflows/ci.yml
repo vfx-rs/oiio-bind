@@ -260,12 +260,11 @@ jobs:
       # and no job set any of them, so every one of those tests printed a line
       # to a stderr nobody reads while `test result` said ok.
       #
-      # Only the files the tests name are fetched: 39MB sparsely against the
-      # 700MB the two corpora weigh, in about six seconds. The patterns carry
-      # no leading slash deliberately. A gitignore pattern containing a slash
-      # is anchored to the root anyway, and the anchored spelling gets
-      # rewritten into a host path by MSYS, which is where this was tested
-      # before it was pushed.
+      # Only the files the tests name are fetched: 52MB sparsely, against the
+      # 700MB the two corpora weigh. The patterns carry no leading slash
+      # deliberately. A gitignore pattern containing a slash is anchored to
+      # the root anyway, and the anchored spelling gets rewritten into a host
+      # path by MSYS, which is where this was tested before it was pushed.
       #
       # OIIO_BIND_REQUIRE_CORPUS turns a skip into a failure. Without it a
       # path that does not exist is indistinguishable from a variable that was
@@ -295,8 +294,10 @@ jobs:
           fetch openexr-images exr \
             DisplayWindow/t08.exr DisplayWindow/t11.exr DisplayWindow/t14.exr \
             ScanLines/Desk.exr ScanLines/Blobbies.exr \
-            MultiResolution/ColorCodedLevels.exr 'v2/LowResLeftView/*.exr'
-          fetch OpenImageIO-images oiio grid-overscan.exr
+            MultiResolution/ColorCodedLevels.exr MultiResolution/Kapaa.exr \
+            'v2/LowResLeftView/*.exr'
+          fetch OpenImageIO-images oiio grid-overscan.exr \
+            gif/gif_oiio_logo_with_alpha.gif
           fetch openexr openexr src/test/bin/test_images/objectid.deep.exr
           du -sh "$corpora"
           find "$corpora" -name '*.exr' | sort
