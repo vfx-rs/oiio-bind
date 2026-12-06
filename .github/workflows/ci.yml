@@ -99,9 +99,14 @@ jobs:
       # same commit as the break rather than at release time. That is what it
       # is for. `oiio-sys` 0.3.0 was a breaking change caught by hand at
       # release; this is the gate that would have caught it when it landed.
+      #
+      # Both packages are named. Without `package` the action runs at the
+      # workspace root, which is also the `oiio` package, and checked only
+      # that one: `oiio-sys` went unchecked until this was added.
       - name: Check semver
         uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239 # v2.9
         with:
+          package: oiio,oiio-sys
           rust-toolchain: 1.95.0
           shared-key: semver
 
