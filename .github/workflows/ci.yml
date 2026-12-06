@@ -111,17 +111,18 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      # macOS runs on macos-14 rather than macos-15. Over twenty runs on
-      # 2026-11-02 the macos-15 arm64 jobs were cancelled sixteen times
-      # against five successes, always the same way: a runner assigned,
-      # then exactly fifteen minutes with zero steps executed, dying
-      # before `Set up job` finished. That is capacity in GitHub's pool,
-      # not anything here, but a workflow that is red three times in four
-      # for reasons nobody can act on teaches people to ignore it.
-      # macos-14 is also arm64, so the coverage is the same. If the
-      # cancellations follow, the next step is one macOS job rather than
-      # two, since the platform is the variable and both OpenImageIO
-      # lines are already covered on Linux.
+      # macOS runs on macos-26, the newest arm64 image and so the last to be
+      # retired. These jobs ran on macos-14 until GitHub stopped serving it:
+      # from 2026-11-06 every macOS job was refused within a second of
+      # being queued, with zero steps and the annotation "The configuration
+      # 'macos-14-arm64-us-default' is not supported". macos-14 had been
+      # chosen over macos-15 because over twenty runs on 2026-11-02 the
+      # macos-15 arm64 jobs were cancelled sixteen times, each after a
+      # runner was assigned and fifteen minutes passed with zero steps
+      # executed. That was capacity in GitHub's pool, not anything here. If
+      # macos-26 shows the same cancellations, the next step is one macOS
+      # job rather than two, since the platform is the variable and both
+      # OpenImageIO lines are already covered on Linux.
       # Both released OpenImageIO lines are supported, so both are tested.
       # 3.1.14 predates the 3.1.16 Targa thumbnail fix (#5236) and 3.2.1.2
       # follows it, so between them they exercise both branches of the
@@ -171,12 +172,12 @@ jobs:
             oiio_exact: 3.2.3.0
             env_file: environment-3.2.3.yml
           - name: macOS arm64
-            os: macos-14
+            os: macos-26
             oiio: '3.1.14'
             oiio_exact: 3.1.14.1
             env_file: environment.yml
           - name: macOS arm64
-            os: macos-14
+            os: macos-26
             oiio: '3.2.1'
             oiio_exact: 3.2.1.2
             env_file: environment-3.2.yml
