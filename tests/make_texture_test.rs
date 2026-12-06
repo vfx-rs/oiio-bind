@@ -483,14 +483,6 @@ fn update_mode_refuses_a_command_line_ending_in_a_blank() {
         &update("maketx \"source.tif "),
     )
     .unwrap();
-    // Outside update mode nothing is compared either.
-    make_texture(
-        TextureMode::Texture,
-        &source,
-        &output,
-        &TextureConfig::new().with_attribute("maketx:full_command_line", "maketx "),
-    )
-    .unwrap();
 
     for line in ["maketx source.tif -o out.tx ", "   ", "maketx \"a b\" \t"] {
         let result = make_texture(TextureMode::Texture, &source, &output, &update(line));
@@ -521,4 +513,16 @@ fn update_mode_refuses_a_command_line_ending_in_a_blank() {
     } else {
         result.unwrap();
     }
+
+    // Outside update mode nothing is compared either. This comes last
+    // because it stamps the texture with the current time rather than the
+    // input's (maketexture.cpp:2030 at v3.2.3.0), and an update-mode call
+    // after it would compare only if both writes fell in the same second.
+    make_texture(
+        TextureMode::Texture,
+        &source,
+        &output,
+        &TextureConfig::new().with_attribute("maketx:full_command_line", "maketx "),
+    )
+    .unwrap();
 }
