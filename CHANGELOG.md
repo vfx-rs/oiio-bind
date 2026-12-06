@@ -11,6 +11,9 @@ name `Error` instead.
 The sections after the first come from a second pass over the library for
 arguments it mishandles.
 
+`oiio-sys` changes one signature (`deepdata_merge_deep_pixels` now returns
+whether the merge happened and why not), so its next release is a minor bump.
+
 ### Guards that 3.2.3.0 makes unnecessary stand down there
 
 The fixes for #5638, #5648 and #5661, and PR #5680's fix for `demosaic` on a
@@ -64,6 +67,19 @@ result, and each has a test.
   and a region naming only some channels is refused.
 - `channel_sum`, `minchan` and `maxchan` into a smaller destination write only
   its own pixels, and now succeed where they used to be refused.
+- Deep images: samples that were counted but never written read as zero in
+  `deep_merge`, `deep_holdout`, deep `paste` and `merge_pixel_from`, and a
+  failed `merge_pixel_from` is reported. `deep_holdout` drops a sample that
+  starts at the holdout's frontier, accepts a holdout wider than its source,
+  and refuses a destination with other channels. Operations that would scale
+  a layer's colour by another layer's alpha where the two alphas differ, or
+  whose answer depends on the order of unsorted samples, are refused; the new
+  `ImageBuf::sort_deep_samples` sorts a pixel first. `deep_merge` and
+  `deep_holdout` of two images far apart are refused, as the flat two-input
+  operations already were. A deep buffer attached to a file whose pixels
+  cannot be read is an error in these operations rather than a crash.
+- `set_deep_sample_count` and `set_pixel_at` refuse an image whose z window
+  leaves out the z = 0 plane they address.
 
 ## 0.3.2 — 2026-11-06
 

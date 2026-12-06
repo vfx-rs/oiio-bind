@@ -56,6 +56,7 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/lib.rs");
     println!("cargo:rerun-if-changed=src/ffi_pixel.h");
     println!("cargo:rerun-if-changed=src/ffi_version.h");
+    println!("cargo:rerun-if-changed=src/ffi_deep_guard.h");
 
     for name in NAMES {
         println!("cargo:rerun-if-changed=src/{name}.rs");

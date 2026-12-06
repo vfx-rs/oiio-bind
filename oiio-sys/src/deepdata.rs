@@ -191,15 +191,50 @@ mod ffi {
 
         pub fn deepdata_merge_overlaps(deepdata: Pin<&mut DeepData>, pixel: i64);
 
+        /// Reports `false` with a message when the merge did not happen: the
+        /// source's deferred sample storage or the grown destination pixel
+        /// could not be allocated, or, on the 3.2 series, OpenImageIO could
+        /// not copy the source's samples.
         pub fn deepdata_merge_deep_pixels(
             deepdata: Pin<&mut DeepData>,
             pixel: i64,
             src: &DeepData,
             srcpixel: i32,
-        );
+            error: &mut String,
+        ) -> bool;
 
         pub fn deepdata_opaque_z(deepdata: &DeepData, pixel: i64) -> f32;
 
         pub fn deepdata_occlusion_cull(deepdata: Pin<&mut DeepData>, pixel: i64);
+
+        /// Whether `deepdata_opaque_z` would answer differently for the pixel
+        /// once sorted by depth.
+        pub fn deepdata_opaque_z_depends_on_order(deepdata: &DeepData, pixel: i64) -> bool;
+
+        /// Whether `deepdata_occlusion_cull` would keep different samples of
+        /// the pixel once sorted by depth.
+        pub fn deepdata_occlusion_cull_depends_on_order(deepdata: &DeepData, pixel: i64) -> bool;
+
+        /// Why `deepdata_merge_deep_pixels` would scale a layer's colour by
+        /// another layer's alpha; empty when it would not.
+        pub fn deepdata_merge_layer_alpha_conflict(
+            deepdata: &DeepData,
+            pixel: i64,
+            src: &DeepData,
+            srcpixel: i64,
+        ) -> String;
+
+        /// Why splitting or merging one pixel of `values`, read through
+        /// `layout`'s channel table, would scale a layer's colour by another
+        /// layer's alpha; empty when it would not. `touched` is 0 for the
+        /// samples spanning `depth` (a split) and 1 for exactly overlapping
+        /// samples (merging overlaps).
+        pub fn deepdata_layer_alpha_conflict(
+            layout: &DeepData,
+            values: &DeepData,
+            pixel: i64,
+            touched: i32,
+            depth: f32,
+        ) -> String;
     }
 }

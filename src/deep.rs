@@ -236,10 +236,14 @@ impl DeepImage {
     /// Merge one pixel's exactly-overlapping samples, per the OpenEXR rules.
     ///
     /// Needs a `Z` channel; OpenImageIO would otherwise return silently
-    /// having merged nothing.
+    /// having merged nothing. Refuses a layer whose colour OpenImageIO would
+    /// combine by another layer's alpha, as [`DeepImage::split_samples`]
+    /// describes.
     pub fn merge_overlap_samples(&mut self, x: i32, y: i32) -> Result<()> {
+        const OPERATION: &str = "merge overlapping samples";
         let pixel = self.pixel_index(x, y)?;
-        self.require_z("merge overlapping samples")?;
+        self.require_z(OPERATION)?;
+        self.require_layer_alphas(OPERATION, self, pixel, Touched::ExactOverlaps, 0.0)?;
         sys::deepdata::deepdata_merge_overlaps(self.inner_mut(), pixel);
         Ok(())
     }
@@ -250,7 +254,12 @@ impl DeepImage {
     /// The two images must share a channel layout, both need their `Z`
     /// channels, and the combined sample count must fit the same stack
     /// scratch [`DeepImage::sort_samples`] documents, since the merge sorts
-    /// the combined pixel.
+    /// the combined pixel. A layer whose colour OpenImageIO would split or
+    /// combine by another layer's alpha is refused, as
+    /// [`DeepImage::split_samples`] describes.
+    ///
+    /// Source samples that were counted but never written are merged as the
+    /// zeros [`DeepImage::value`] reads them as.
     pub fn merge_pixel_from(
         &mut self,
         x: i32,
@@ -259,18 +268,19 @@ impl DeepImage {
         src_x: i32,
         src_y: i32,
     ) -> Result<()> {
+        const OPERATION: &str = "merge deep pixels";
         let pixel = self.pixel_index(x, y)?;
         let src_pixel = src.pixel_index(src_x, src_y)?;
-        self.require_z("merge deep pixels")?;
+        self.require_z(OPERATION)?;
         if src.z_channel().is_none() {
             return Err(Error::operation(
-                "merge deep pixels",
+                OPERATION,
                 "the source has no Z channel".to_owned(),
             ));
         }
         if !sys::deepdata::deepdata_same_channeltypes(self.inner(), src.inner()) {
             return Err(Error::operation(
-                "merge deep pixels",
+                OPERATION,
                 "the images disagree on channel types; merging reads the source's \
                  samples with this image's layout"
                     .to_owned(),
@@ -288,21 +298,51 @@ impl DeepImage {
             .saturating_mul(before)
             .saturating_mul(2)
             .saturating_add(before);
-        self.require_stack_scratch("merge deep pixels", combined)?;
+        self.require_stack_scratch(OPERATION, combined)?;
+        // Only the samples OpenImageIO actually splits or combines are
+        // scaled by an alpha, and only when both pixels hold samples; the
+        // shim's merge_layer_alpha_conflict works out which. The source's
+        // samples are read through this image's channel table.
+        let conflict = sys::deepdata::deepdata_merge_layer_alpha_conflict(
+            self.inner(),
+            pixel,
+            src.inner(),
+            src_pixel,
+        );
+        if !conflict.is_empty() {
+            return Err(Error::operation(OPERATION, conflict));
+        }
         // The 3.1 series takes the source pixel as an int (widened to
         // int64 upstream only after 3.1); the crate's pixel cap keeps every
         // index within it.
         let src_pixel = i32::try_from(src_pixel)
             .map_err(|_| Error::InvalidRoi("source pixel index exceeds i32::MAX".to_owned()))?;
-        sys::deepdata::deepdata_merge_deep_pixels(self.inner_mut(), pixel, src.inner(), src_pixel);
+        let mut error = String::new();
+        if !sys::deepdata::deepdata_merge_deep_pixels(
+            self.inner_mut(),
+            pixel,
+            src.inner(),
+            src_pixel,
+            &mut error,
+        ) {
+            return Err(Error::operation(OPERATION, error));
+        }
         Ok(())
     }
 
     /// The depth at which one pixel becomes fully opaque, or `None` when it
     /// never does — no samples, no depth channel, or alpha never reaching
     /// one. OpenImageIO spells that absence `f32::MAX`.
+    ///
+    /// OpenImageIO answers with the first opaque sample in storage order
+    /// (`deepdata.cpp:1240-1252` at v3.2.3.0), which is the nearest only once
+    /// the pixel is sorted. A pixel whose answer would change by sorting is
+    /// refused; sort it first with [`DeepImage::sort_samples`].
     pub fn opaque_depth(&self, x: i32, y: i32) -> Result<Option<f32>> {
         let pixel = self.pixel_index(x, y)?;
+        if sys::deepdata::deepdata_opaque_z_depends_on_order(self.inner(), pixel) {
+            return Err(unsorted("opaque depth"));
+        }
         let depth = sys::deepdata::deepdata_opaque_z(self.inner(), pixel);
         Ok((depth != f32::MAX).then_some(depth))
     }
@@ -310,14 +350,21 @@ impl DeepImage {
     /// Drop every sample behind the first fully opaque one in a pixel.
     ///
     /// Needs an alpha channel; OpenImageIO would otherwise return silently
-    /// having culled nothing.
+    /// having culled nothing. OpenImageIO keeps everything up to the first
+    /// opaque sample in storage order (`deepdata.cpp:1263-1276` at
+    /// v3.2.3.0), so a pixel whose kept samples would change by sorting is
+    /// refused; sort it first with [`DeepImage::sort_samples`].
     pub fn occlusion_cull_samples(&mut self, x: i32, y: i32) -> Result<()> {
+        const OPERATION: &str = "occlusion cull";
         let pixel = self.pixel_index(x, y)?;
         if sys::deepdata::deepdata_a_channel(self.inner()) < 0 {
             return Err(Error::operation(
-                "occlusion cull",
+                OPERATION,
                 "the image has no alpha channel to test opacity with".to_owned(),
             ));
+        }
+        if sys::deepdata::deepdata_occlusion_cull_depends_on_order(self.inner(), pixel) {
+            return Err(unsorted(OPERATION));
         }
         sys::deepdata::deepdata_occlusion_cull(self.inner_mut(), pixel);
         Ok(())
@@ -327,13 +374,53 @@ impl DeepImage {
     /// colour redistributed per the OpenEXR deep-merging rules. Returns
     /// whether anything was split; an image without both `Z` and `Zback`
     /// channels has no sample extents to split, and reports `false`.
+    ///
+    /// Each colour channel is scaled by its own alpha. OpenImageIO pairs
+    /// `layer.R` with `layer.AR` when there is one and otherwise with the
+    /// image's first alpha channel, never with `layer.A`
+    /// (`deepdata.cpp:401-431` at v3.2.3.0). Where that pairing picks an alpha
+    /// holding different values from the layer's own in the samples being
+    /// split, the colour would come out wrong, so the call is refused. Naming
+    /// a layer's alphas per channel (`layer.AR`, `layer.AG`, `layer.AB`)
+    /// gives OpenImageIO a pairing it gets right.
     pub fn split_samples(&mut self, x: i32, y: i32, depth: f32) -> Result<bool> {
         let pixel = self.pixel_index(x, y)?;
+        self.require_layer_alphas(
+            "split deep samples",
+            self,
+            pixel,
+            Touched::SpanningDepth,
+            depth,
+        )?;
         Ok(sys::deepdata::deepdata_split(
             self.inner_mut(),
             pixel,
             depth,
         ))
+    }
+
+    /// Refuse when splitting or merging `values`' pixel through this image's
+    /// channel table would scale a layer's colour by another layer's alpha.
+    fn require_layer_alphas(
+        &self,
+        operation: &'static str,
+        values: &DeepImage,
+        pixel: i64,
+        touched: Touched,
+        depth: f32,
+    ) -> Result<()> {
+        let conflict = sys::deepdata::deepdata_layer_alpha_conflict(
+            self.inner(),
+            values.inner(),
+            pixel,
+            touched as i32,
+            depth,
+        );
+        if conflict.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::operation(operation, conflict))
+        }
     }
 
     fn samples_at(&self, pixel: i64) -> u64 {
@@ -350,23 +437,8 @@ impl DeepImage {
         Ok(())
     }
 
-    /// The per-pixel operations copy the pixel through OpenImageIO's stack
-    /// frame with `alloca`, sized by samples times sample bytes; past the
-    /// stack there is no error, only a crash, so the bound lives here.
     fn require_stack_scratch(&self, operation: &'static str, samples: u64) -> Result<()> {
-        let sample_bytes = sys::deepdata::deepdata_samplesize(self.inner()).max(1) as u64;
-        let bytes = samples.saturating_mul(sample_bytes.saturating_add(4));
-        const SCRATCH_LIMIT: u64 = 256 * 1024;
-        if bytes > SCRATCH_LIMIT {
-            return Err(Error::operation(
-                operation,
-                format!(
-                    "this pixel's samples need {bytes} bytes of per-call stack \
-                     scratch, over the {SCRATCH_LIMIT}-byte bound"
-                ),
-            ));
-        }
-        Ok(())
+        require_stack_scratch(self.inner(), operation, samples)
     }
 
     pub(crate) fn native(&self) -> &sys::deepdata::DeepData {
@@ -555,4 +627,46 @@ impl std::fmt::Debug for DeepImage {
             .field("pixels", &self.pixel_count())
             .finish_non_exhaustive()
     }
+}
+
+/// Which samples of a pixel a split or merge scales by their alpha; the
+/// numbering is `deep_guard::Touched` in `ffi_deep_guard.h`.
+#[derive(Clone, Copy)]
+enum Touched {
+    SpanningDepth = 0,
+    ExactOverlaps = 1,
+}
+
+fn unsorted(operation: &'static str) -> Error {
+    Error::operation(
+        operation,
+        "this pixel's samples are not sorted by depth, and the answer depends \
+         on their order; sort them first with DeepImage::sort_samples"
+            .to_owned(),
+    )
+}
+
+/// The per-pixel operations copy the pixel through OpenImageIO's stack frame
+/// with `alloca`, sized by samples times sample bytes; past the stack there is
+/// no error, only a crash, so the bound lives here. Shared by
+/// [`DeepImage::sort_samples`] and `ImageBuf::sort_deep_samples`, which sort
+/// the same `DeepData`.
+pub(crate) fn require_stack_scratch(
+    deep: &sys::deepdata::DeepData,
+    operation: &'static str,
+    samples: u64,
+) -> Result<()> {
+    let sample_bytes = sys::deepdata::deepdata_samplesize(deep).max(1) as u64;
+    let bytes = samples.saturating_mul(sample_bytes.saturating_add(4));
+    const SCRATCH_LIMIT: u64 = 256 * 1024;
+    if bytes > SCRATCH_LIMIT {
+        return Err(Error::operation(
+            operation,
+            format!(
+                "this pixel's samples need {bytes} bytes of per-call stack \
+                 scratch, over the {SCRATCH_LIMIT}-byte bound"
+            ),
+        ));
+    }
+    Ok(())
 }

@@ -163,13 +163,29 @@ deepdata_sort(DeepData& deepdata, int64_t pixel);
 void
 deepdata_merge_overlaps(DeepData& deepdata, int64_t pixel);
 
-void
+bool
 deepdata_merge_deep_pixels(DeepData& deepdata, int64_t pixel,
-                           const DeepData& src, int srcpixel);
+                           const DeepData& src, int srcpixel,
+                           rust::String& error);
 
 float
 deepdata_opaque_z(const DeepData& deepdata, int64_t pixel);
 
 void
 deepdata_occlusion_cull(DeepData& deepdata, int64_t pixel);
+
+bool
+deepdata_opaque_z_depends_on_order(const DeepData& deepdata, int64_t pixel);
+
+bool
+deepdata_occlusion_cull_depends_on_order(const DeepData& deepdata,
+                                         int64_t pixel);
+
+rust::String
+deepdata_merge_layer_alpha_conflict(const DeepData& deepdata, int64_t pixel,
+                                    const DeepData& src, int64_t srcpixel);
+
+rust::String
+deepdata_layer_alpha_conflict(const DeepData& layout, const DeepData& values,
+                              int64_t pixel, int touched, float depth);
 }  // namespace oiio

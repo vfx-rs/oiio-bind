@@ -700,3 +700,477 @@ fn deep_merge_splits_samples_that_overlap_in_depth() {
         "points at different depths are interleaved, not split"
     );
 }
+
+/// A 1x1 deep image with the given channel names whose one pixel holds the
+/// given samples, each a full set of channel values in channel order.
+fn deep_pixel(names: &[&str], samples: &[&[f32]]) -> ImageBuf {
+    let spec = ImageSpec::new(1, 1, names.len() as u32, PixelFormat::F32)
+        .unwrap()
+        .with_channel_names(names.to_vec())
+        .unwrap()
+        .as_deep();
+    let mut image = ImageBuf::new(&spec).unwrap();
+    image
+        .set_deep_sample_count(0, 0, samples.len() as u32)
+        .unwrap();
+    for (s, values) in samples.iter().enumerate() {
+        for (c, &value) in values.iter().enumerate() {
+            image
+                .set_deep_value(0, 0, c as u32, s as u32, value)
+                .unwrap();
+        }
+    }
+    image
+}
+
+/// An R,G,B,A,Z deep image whose one pixel has `samples` samples counted and
+/// no value ever written.
+///
+/// OpenImageIO allocates deep sample storage on the first write, so until
+/// then the counts describe storage that does not exist yet.
+/// `DeepData::deep_value` reads such a sample as zero, but
+/// `DeepData::copy_deep_pixel` copies straight from the missing storage with
+/// `memcpy` (`deepdata.cpp:931-933` at v3.2.3.0): an access violation.
+fn counted_but_unwritten(samples: u32) -> ImageBuf {
+    let spec = ImageSpec::new(1, 1, 5, PixelFormat::F32)
+        .unwrap()
+        .with_channel_names(["R", "G", "B", "A", "Z"])
+        .unwrap()
+        .as_deep();
+    let mut image = ImageBuf::new(&spec).unwrap();
+    image.set_deep_sample_count(0, 0, samples).unwrap();
+    image
+}
+
+fn depths(image: &ImageBuf, z_channel: u32) -> Vec<f32> {
+    (0..image.deep_sample_count(0, 0))
+        .map(|s| image.deep_value(0, 0, z_channel, s).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_deep_paste_reads_samples_that_were_never_written_as_zero() {
+    let src = counted_but_unwritten(2);
+    assert_eq!(src.deep_value(0, 0, 4, 1).unwrap(), 0.0);
+
+    let mut pasted = ImageBuf::empty().unwrap();
+    algo::paste(&mut pasted, [0, 0, 0], 0, &src, None).unwrap();
+    assert_eq!(pasted.deep_sample_count(0, 0), 2);
+    for sample in 0..2 {
+        for channel in 0..5 {
+            assert_eq!(pasted.deep_value(0, 0, channel, sample).unwrap(), 0.0);
+        }
+    }
+}
+
+#[test]
+fn a_deep_holdout_reads_samples_that_were_never_written_as_zero() {
+    let src = counted_but_unwritten(2);
+    // Opaque at depth 10, well behind the source's zero-depth samples.
+    let holdout = deep_pixel(&["R", "G", "B", "A", "Z"], &[&[0.0, 0.0, 0.0, 1.0, 10.0]]);
+
+    let mut held = ImageBuf::empty().unwrap();
+    algo::deep_holdout(&mut held, &src, &holdout, None).unwrap();
+    assert_eq!(held.deep_sample_count(0, 0), 2);
+    assert_eq!(depths(&held, 4), vec![0.0, 0.0]);
+}
+
+/// Both of `merge_deep_pixels`' copies read the second image's storage: the
+/// whole-pixel copy into an empty pixel crashed, and the per-sample copy into
+/// a non-empty one failed after the pixel had already grown. On 3.2 that
+/// failure came back as an error with no message; on 3.1 it was ignored and
+/// the merge went on over samples nothing had written.
+#[test]
+fn a_deep_merge_reads_samples_that_were_never_written_as_zero() {
+    let unwritten = counted_but_unwritten(2);
+
+    let empty_a = counted_but_unwritten(0);
+    let mut merged = ImageBuf::empty().unwrap();
+    algo::deep_merge(&mut merged, &empty_a, &unwritten, false, None).unwrap();
+    assert_eq!(depths(&merged, 4), vec![0.0, 0.0]);
+
+    let a = deep_pixel(&["R", "G", "B", "A", "Z"], &[&[0.5, 0.5, 0.5, 0.5, 5.0]]);
+    let mut merged = ImageBuf::empty().unwrap();
+    algo::deep_merge(&mut merged, &a, &unwritten, false, None).unwrap();
+    // The two zero-depth samples overlap exactly and merge into one, in
+    // front of A's sample at 5.
+    assert_eq!(depths(&merged, 4), vec![0.0, 5.0]);
+}
+
+/// A sample that starts exactly at the holdout's opaque frontier lies wholly
+/// behind it. OpenImageIO's first discard pass tests `Z > frontier`
+/// (`imagebufalgo_deep.cpp:424` at v3.2.3.0), so it keeps a sample whose Z
+/// equals the frontier, and the `Zback > frontier` pass that would drop it
+/// runs only when some sample in the pixel was split (`:430`).
+#[test]
+fn a_deep_holdout_drops_a_sample_that_starts_at_the_frontier() {
+    let names = ["R", "G", "B", "A", "Z", "Zback"];
+    let src = deep_pixel(
+        &names,
+        &[
+            &[0.5, 0.5, 0.5, 0.5, 1.0, 2.0],
+            &[0.5, 0.5, 0.5, 0.5, 5.0, 9.0],
+        ],
+    );
+    // Opaque from 4 to 5, so the frontier is at 5.
+    let holdout = deep_pixel(&names, &[&[0.0, 0.0, 0.0, 1.0, 4.0, 5.0]]);
+
+    let mut held = ImageBuf::empty().unwrap();
+    algo::deep_holdout(&mut held, &src, &holdout, None).unwrap();
+    assert_eq!(
+        held.deep_sample_count(0, 0),
+        1,
+        "the 5..9 sample lies wholly behind the frontier"
+    );
+    assert_eq!(held.deep_value(0, 0, 5, 0).unwrap(), 2.0);
+}
+
+/// The repair for the frontier case runs over the destination's window, and
+/// a destination larger than the source has pixels deep_holdout never
+/// writes. Those keep whatever they held, as they do in OpenImageIO.
+#[test]
+fn a_deep_holdout_leaves_destination_pixels_outside_the_source_alone() {
+    let names = ["R", "G", "B", "A", "Z", "Zback"];
+    let src = deep_pixel(&names, &[&[0.5, 0.5, 0.5, 0.5, 1.0, 2.0]]);
+    let wide = ImageSpec::new(2, 1, 6, PixelFormat::F32)
+        .unwrap()
+        .with_channel_names(names)
+        .unwrap()
+        .as_deep();
+    let mut holdout = ImageBuf::new(&wide).unwrap();
+    let mut dst = ImageBuf::new(&wide).unwrap();
+    for x in 0..2 {
+        holdout.set_deep_sample_count(x, 0, 1).unwrap();
+        holdout.set_deep_value(x, 0, 3, 0, 1.0).unwrap();
+        holdout.set_deep_value(x, 0, 4, 0, 4.0).unwrap();
+        holdout.set_deep_value(x, 0, 5, 0, 5.0).unwrap();
+    }
+    // A sample at the frontier, in a pixel the source does not cover.
+    dst.set_deep_sample_count(1, 0, 1).unwrap();
+    dst.set_deep_value(1, 0, 4, 0, 5.0).unwrap();
+    dst.set_deep_value(1, 0, 5, 0, 9.0).unwrap();
+
+    algo::deep_holdout(&mut dst, &src, &holdout, None).unwrap();
+    assert_eq!(dst.deep_sample_count(0, 0), 1);
+    assert_eq!(dst.deep_sample_count(1, 0), 1, "a pixel the source misses");
+    assert_eq!(dst.deep_value(1, 0, 4, 0).unwrap(), 5.0);
+}
+
+/// The holdout's other channels are not read, so it may be wider than the
+/// source. With an empty destination, IBAprep gives the destination as many
+/// channels as the widest input (`imagebufalgo.cpp:194-198` at v3.2.3.0), and
+/// `copy_deep_pixel` then refuses every pixel on the channel count
+/// (`deepdata.cpp:922-926`). 3.2 reported that as an error with no message;
+/// 3.1 ignored it and returned an image with no samples at all.
+#[test]
+fn a_deep_holdout_accepts_a_holdout_wider_than_the_source() {
+    let src = deep_pixel(&["R", "G", "B", "A", "Z"], &[&[0.5, 0.5, 0.5, 0.5, 1.0]]);
+    let holdout = deep_pixel(
+        &["R", "G", "B", "A", "Z", "extra"],
+        &[&[0.0, 0.0, 0.0, 1.0, 10.0, 0.0]],
+    );
+
+    let mut dst = ImageBuf::empty().unwrap();
+    algo::deep_holdout(&mut dst, &src, &holdout, None).unwrap();
+    assert_eq!(dst.channel_count(), 5);
+    assert_eq!(dst.deep_sample_count(0, 0), 1);
+    assert_eq!(dst.deep_value(0, 0, 4, 0).unwrap(), 1.0);
+}
+
+/// A destination allocated with a different channel count from the source
+/// cannot take a copy of a source pixel, which is what deep_holdout does.
+/// One that does not overlap the source is never written, and is left alone.
+#[test]
+fn a_deep_holdout_refuses_a_destination_whose_channels_differ_from_the_source() {
+    let src = deep_pixel(&["R", "G", "B", "A", "Z"], &[&[0.5, 0.5, 0.5, 0.5, 1.0]]);
+    let holdout = deep_pixel(&["R", "G", "B", "A", "Z"], &[&[0.0, 0.0, 0.0, 1.0, 10.0]]);
+    let six = ImageSpec::new(1, 1, 6, PixelFormat::F32)
+        .unwrap()
+        .with_channel_names(["R", "G", "B", "A", "Z", "extra"])
+        .unwrap()
+        .as_deep();
+
+    let mut dst = ImageBuf::new(&six).unwrap();
+    let error = algo::deep_holdout(&mut dst, &src, &holdout, None).unwrap_err();
+    assert!(
+        error.to_string().contains("6 channels"),
+        "unexpected message: {error}"
+    );
+
+    let mut elsewhere = ImageBuf::new(&six.clone().with_origin([10, 10, 0])).unwrap();
+    algo::deep_holdout(&mut elsewhere, &src, &holdout, None).unwrap();
+    assert_eq!(elsewhere.deep_sample_count(10, 10), 0);
+}
+
+/// A layer's colour channel must split and merge with its own layer's alpha.
+/// OpenImageIO pairs `diffuse.R` with `diffuse.AR` if there is one and
+/// otherwise with the image's first alpha, never with `diffuse.A`
+/// (`deepdata.cpp:409-431` at v3.2.3.0). Here that first alpha is the main
+/// `A`, which is opaque, so the split copies `diffuse.R` unscaled into both
+/// halves while `diffuse.A` is split.
+#[test]
+fn a_deep_holdout_splits_a_layer_with_its_own_alpha() {
+    let names = ["A", "R", "Z", "Zback", "diffuse.A", "diffuse.R"];
+    let src = deep_pixel(&names, &[&[1.0, 1.0, 0.0, 2.0, 0.5, 0.5]]);
+    // Opaque at 1, which splits the source's 0..2 sample in half.
+    let holdout = deep_pixel(&names, &[&[1.0, 0.0, 1.0, 1.0, 0.0, 0.0]]);
+
+    let mut held = ImageBuf::empty().unwrap();
+    match algo::deep_holdout(&mut held, &src, &holdout, None) {
+        Err(error) => assert!(
+            error.to_string().contains("diffuse.R"),
+            "unexpected message: {error}"
+        ),
+        Ok(()) => {
+            assert_eq!(held.deep_sample_count(0, 0), 1);
+            let layer_alpha = held.deep_value(0, 0, 4, 0).unwrap();
+            let layer_red = held.deep_value(0, 0, 5, 0).unwrap();
+            assert!(
+                (layer_red - layer_alpha).abs() < 1e-5,
+                "diffuse.R {layer_red} against diffuse.A {layer_alpha}"
+            );
+        }
+    }
+
+    // Where the layer's alpha holds the same values as the one OpenImageIO
+    // uses, its answer is right, and nothing is refused.
+    let agreeing = deep_pixel(&names, &[&[0.5, 0.5, 0.0, 2.0, 0.5, 0.5]]);
+    let mut held = ImageBuf::empty().unwrap();
+    algo::deep_holdout(&mut held, &agreeing, &holdout, None).unwrap();
+    let layer_alpha = held.deep_value(0, 0, 4, 0).unwrap();
+    let layer_red = held.deep_value(0, 0, 5, 0).unwrap();
+    assert!((layer_red - layer_alpha).abs() < 1e-5);
+}
+
+#[test]
+fn a_deep_merge_splits_a_layer_with_its_own_alpha() {
+    let names = ["A", "R", "Z", "Zback", "diffuse.A", "diffuse.R"];
+    let a = deep_pixel(&names, &[&[1.0, 1.0, 0.0, 2.0, 0.5, 0.5]]);
+    // A point sample at 1 splits A's 0..2 sample in half.
+    let b = deep_pixel(&names, &[&[0.5, 0.5, 1.0, 1.0, 0.5, 0.5]]);
+
+    let mut merged = ImageBuf::empty().unwrap();
+    match algo::deep_merge(&mut merged, &a, &b, false, None) {
+        Err(error) => assert!(
+            error.to_string().contains("diffuse.R"),
+            "unexpected message: {error}"
+        ),
+        Ok(()) => {
+            for sample in 0..merged.deep_sample_count(0, 0) {
+                let layer_alpha = merged.deep_value(0, 0, 4, sample).unwrap();
+                let layer_red = merged.deep_value(0, 0, 5, sample).unwrap();
+                assert!(
+                    (layer_red - layer_alpha).abs() < 1e-5,
+                    "sample {sample}: diffuse.R {layer_red} against diffuse.A {layer_alpha}"
+                );
+            }
+        }
+    }
+}
+
+/// deep_holdout discards from the first sample, in storage order, that lies
+/// past the frontier (`imagebufalgo_deep.cpp:423-428` at v3.2.3.0), so a
+/// far sample stored first takes the near one with it.
+#[test]
+fn a_deep_holdout_needs_sorted_samples() {
+    let names = ["R", "G", "B", "A", "Z"];
+    let mut src = deep_pixel(
+        &names,
+        &[&[0.5, 0.5, 0.5, 0.5, 10.0], &[0.5, 0.5, 0.5, 0.5, 2.0]],
+    );
+    let holdout = deep_pixel(&names, &[&[0.0, 0.0, 0.0, 1.0, 5.0]]);
+
+    let mut held = ImageBuf::empty().unwrap();
+    match algo::deep_holdout(&mut held, &src, &holdout, None) {
+        Err(error) => assert!(
+            error.to_string().contains("sort_deep_samples"),
+            "unexpected message: {error}"
+        ),
+        Ok(()) => assert_eq!(depths(&held, 4), vec![2.0], "the near sample survives"),
+    }
+
+    src.sort_deep_samples(0, 0).unwrap();
+    let mut held = ImageBuf::empty().unwrap();
+    algo::deep_holdout(&mut held, &src, &holdout, None).unwrap();
+    assert_eq!(depths(&held, 4), vec![2.0]);
+}
+
+/// Where only one input has samples, `merge_deep_pixels` returns before it
+/// sorts (`deepdata.cpp:1167-1174` at v3.2.3.0), and the occlusion cull that
+/// follows keeps everything up to the first opaque sample in storage order.
+#[test]
+fn a_culling_deep_merge_needs_sorted_samples() {
+    let names = ["R", "G", "B", "A", "Z"];
+    let mut a = deep_pixel(
+        &names,
+        &[&[0.5, 0.5, 0.5, 1.0, 10.0], &[0.5, 0.5, 0.5, 1.0, 2.0]],
+    );
+    let b = counted_but_unwritten(0);
+
+    let mut merged = ImageBuf::empty().unwrap();
+    match algo::deep_merge(&mut merged, &a, &b, true, None) {
+        Err(error) => assert!(
+            error.to_string().contains("sort_deep_samples"),
+            "unexpected message: {error}"
+        ),
+        Ok(()) => assert_eq!(depths(&merged, 4), vec![2.0], "the nearer opaque sample"),
+    }
+
+    // Without the cull the order does not matter, and nothing is refused.
+    let mut merged = ImageBuf::empty().unwrap();
+    algo::deep_merge(&mut merged, &a, &b, false, None).unwrap();
+    assert_eq!(merged.deep_sample_count(0, 0), 2);
+
+    a.sort_deep_samples(0, 0).unwrap();
+    let mut merged = ImageBuf::empty().unwrap();
+    algo::deep_merge(&mut merged, &a, &b, true, None).unwrap();
+    assert_eq!(depths(&merged, 4), vec![2.0]);
+}
+
+/// The safe API addresses deep pixels at z = 0, and OpenImageIO's sample
+/// count setter does not check the range (`imagebuf.cpp:2959-2966` at
+/// v3.2.3.0); `DeepData::set_samples` then drops the write. A z window that
+/// excludes 0 used to report success for a count that was never set.
+#[test]
+fn a_deep_sample_count_outside_the_z_window_is_refused() {
+    let spec = ImageSpec::new(4, 4, 1, PixelFormat::F32)
+        .unwrap()
+        .with_channel_names(["Z"])
+        .unwrap()
+        .with_origin([0, 0, 5])
+        .as_deep();
+    let mut image = ImageBuf::new(&spec).unwrap();
+    let result = image.set_deep_sample_count(1, 1, 3);
+    assert!(
+        result.is_err(),
+        "set_deep_sample_count returned Ok but the count reads {}",
+        image.deep_sample_count(1, 1)
+    );
+    println!("refused: {}", result.unwrap_err());
+}
+
+/// flatten composites in storage order and stops at the first opaque sample
+/// (`imagebufalgo_deep.cpp:58-61` at v3.2.3.0), so a far sample stored first
+/// is laid over a near one. OpenImageIO's own comment says it assumes sorted
+/// samples (`:26`).
+#[test]
+fn flatten_needs_sorted_samples() {
+    let names = ["R", "G", "B", "A", "Z"];
+    // A red sample far away, stored before a black one close up.
+    let mut src = deep_pixel(
+        &names,
+        &[&[1.0, 0.0, 0.0, 0.5, 10.0], &[0.0, 0.0, 0.0, 0.5, 2.0]],
+    );
+    let mut sorted = deep_pixel(
+        &names,
+        &[&[0.0, 0.0, 0.0, 0.5, 2.0], &[1.0, 0.0, 0.0, 0.5, 10.0]],
+    );
+    let mut expected = ImageBuf::empty().unwrap();
+    algo::flatten(&mut expected, &sorted, None).unwrap();
+    let expected = flat_pixel(&expected, 0, 0);
+    assert_eq!(expected[0], 0.5, "the near black sample hides half the red");
+
+    let mut flat = ImageBuf::empty().unwrap();
+    match algo::flatten(&mut flat, &src, None) {
+        Err(error) => assert!(
+            error.to_string().contains("sort_deep_samples"),
+            "unexpected message: {error}"
+        ),
+        Ok(()) => assert_eq!(flat_pixel(&flat, 0, 0), expected),
+    }
+
+    src.sort_deep_samples(0, 0).unwrap();
+    let mut flat = ImageBuf::empty().unwrap();
+    algo::flatten(&mut flat, &src, None).unwrap();
+    assert_eq!(flat_pixel(&flat, 0, 0), expected);
+
+    // Sorting a sorted pixel changes nothing.
+    sorted.sort_deep_samples(0, 0).unwrap();
+    assert_eq!(depths(&sorted, 4), vec![2.0, 10.0]);
+}
+
+/// Merging scales a sample by its alpha only where it is split or combined
+/// with another. Layered samples at distinct depths are merged correctly
+/// whatever their alphas, and are not refused.
+#[test]
+fn a_deep_merge_of_layers_that_do_not_overlap_is_not_refused() {
+    let names = ["A", "R", "Z", "Zback", "diffuse.A", "diffuse.R"];
+    let near = deep_pixel(&names, &[&[1.0, 1.0, 1.0, 1.0, 0.5, 0.5]]);
+    let far = deep_pixel(&names, &[&[1.0, 1.0, 5.0, 5.0, 0.5, 0.5]]);
+
+    let mut merged = ImageBuf::empty().unwrap();
+    algo::deep_merge(&mut merged, &near, &far, false, None).unwrap();
+    assert_eq!(depths(&merged, 2), vec![1.0, 5.0]);
+    assert_eq!(merged.deep_value(0, 0, 5, 0).unwrap(), 0.5);
+}
+
+/// A deep buffer attached to a file reads its pixels on first use. When the
+/// file can no longer be opened by then, the spec still says deep and the
+/// DeepData behind it was never set up, so every operation that asks it about
+/// its channels has to refuse rather than reach a null implementation.
+#[test]
+fn a_deep_file_whose_pixels_cannot_be_read_is_an_error_not_a_crash() {
+    let scratch = common::ScratchDir::new("unreadabledeep");
+    let good = deep_image(8, 8, 2);
+    // One file per buffer: each is attached, has its header read, and is
+    // then deleted before anything asks for its pixels.
+    let mut count = 0;
+    let mut open = || {
+        count += 1;
+        let path = scratch.file(&format!("gone{count}.exr"));
+        deep_image(8, 8, 2).write(&path).unwrap();
+        let image = ImageBuf::from_path(&path).unwrap();
+        assert!(image.is_deep(), "the header should read as deep");
+        std::fs::remove_file(&path).expect("the file could be deleted");
+        image
+    };
+
+    let mut errors = Vec::new();
+    errors.push(open().sort_deep_samples(0, 0).unwrap_err());
+    let mut dst = ImageBuf::empty().unwrap();
+    errors.push(algo::flatten(&mut dst, &open(), None).unwrap_err());
+    let mut dst = ImageBuf::empty().unwrap();
+    errors.push(algo::deep_merge(&mut dst, &open(), &good, true, None).unwrap_err());
+    let mut dst = ImageBuf::empty().unwrap();
+    errors.push(algo::deep_merge(&mut dst, &good, &open(), false, None).unwrap_err());
+    let mut dst = ImageBuf::empty().unwrap();
+    errors.push(algo::deep_holdout(&mut dst, &open(), &good, None).unwrap_err());
+    let mut dst = ImageBuf::empty().unwrap();
+    errors.push(algo::deep_holdout(&mut dst, &good, &open(), None).unwrap_err());
+    let mut dst = open();
+    errors.push(algo::deep_holdout(&mut dst, &good, &good, None).unwrap_err());
+    for error in &errors {
+        println!("{error}");
+        assert!(error.to_string().contains("could not be read"), "{error}");
+    }
+}
+
+/// Two deep images far apart, combined with no region into an empty
+/// destination, would be merged over their whole bounding box. That is
+/// refused, as it is for the flat two-input operations; a region, or a
+/// destination already allocated, decides the extent instead and is allowed.
+#[test]
+fn deep_operations_on_images_far_apart_are_refused() {
+    let near = deep_image(2, 2, 1);
+    let spec = ImageSpec::new(2, 2, 5, PixelFormat::F32)
+        .unwrap()
+        .with_channel_names(["R", "G", "B", "A", "Z"])
+        .unwrap()
+        .with_origin([100_000, 100_000, 0])
+        .as_deep();
+    let far = ImageBuf::new(&spec).unwrap();
+
+    let mut dst = ImageBuf::empty().unwrap();
+    let error = algo::deep_merge(&mut dst, &near, &far, false, None).unwrap_err();
+    assert!(error.to_string().contains("too far apart"), "{error}");
+    let mut dst = ImageBuf::empty().unwrap();
+    let error = algo::deep_holdout(&mut dst, &near, &far, None).unwrap_err();
+    assert!(error.to_string().contains("too far apart"), "{error}");
+
+    // With a region, the extent is the caller's.
+    let region = Roi::new(0..2, 0..2, 0..1, 0..5).unwrap();
+    let mut dst = ImageBuf::empty().unwrap();
+    algo::deep_merge(&mut dst, &near, &far, false, Some(region)).unwrap();
+    let mut dst = ImageBuf::empty().unwrap();
+    algo::deep_holdout(&mut dst, &near, &far, Some(region)).unwrap();
+}

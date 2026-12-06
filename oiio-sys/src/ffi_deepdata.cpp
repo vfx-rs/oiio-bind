@@ -1,5 +1,8 @@
 #include "ffi_deepdata.h"
+#include "ffi_deep_guard.h"
 #include <OpenImageIO/span.h>
+
+#include <type_traits>
 
 namespace oiio {
 
@@ -439,15 +442,63 @@ deepdata_merge_overlaps(DeepData& deepdata, int64_t pixel)
     deepdata.merge_overlaps(pixel);
 }
 
-void
-deepdata_merge_deep_pixels(DeepData& deepdata, int64_t pixel,
-                           const DeepData& src, int srcpixel)
+namespace {
+
+// The 3.2 series returns whether the merge happened, from an int64_t overload
+// (deepdata.h:193-194 at v3.2.3.0); 3.1 has only a void overload taking the
+// source pixel as an int. A template keeps the branch for the other series
+// from being compiled.
+template<typename Deep>
+bool
+merge_reporting(Deep& deepdata, int64_t pixel, const Deep& src, int srcpixel)
 {
-    // Merging grows the destination pixel, which can reach the storage
-    // resize; on failure the pixel keeps its previous samples.
-    try {
+    using Result = decltype(deepdata.merge_deep_pixels(pixel, src,
+                                                       int64_t(srcpixel)));
+    if constexpr (std::is_same_v<Result, bool>) {
+        return deepdata.merge_deep_pixels(pixel, src, int64_t(srcpixel));
+    } else {
         deepdata.merge_deep_pixels(pixel, src, srcpixel);
-    } catch (const std::exception&) {
+        return true;
+    }
+}
+
+}  // namespace
+
+bool
+deepdata_merge_deep_pixels(DeepData& deepdata, int64_t pixel,
+                           const DeepData& src, int srcpixel,
+                           rust::String& error)
+{
+    error = rust::String();
+    // A source whose samples were counted but never written has no storage
+    // yet. Merging into an empty pixel then memcpys from NULL, and merging
+    // into a non-empty one grows the pixel and then fails to fill the room it
+    // made, leaving zeros or the values of samples the pixel had erased. 3.2
+    // reports that failure and 3.1 ignores it; neither undoes the growth. See
+    // deep_guard::materialise.
+    std::string allocation;
+    if (!deep_guard::materialise(&src, allocation)) {
+        error = rust::String::lossy(
+            ("the source's deep samples could not be allocated: " + allocation)
+                .c_str());
+        return false;
+    }
+    // Merging grows the destination pixel, which can reach the storage
+    // resize.
+    try {
+        if (!merge_reporting(deepdata, pixel, src, srcpixel)) {
+            error = rust::String::lossy(
+                "OpenImageIO could not copy the source's samples into the "
+                "pixel");
+            return false;
+        }
+        return true;
+    } catch (const std::exception& exception) {
+        const std::string recorded = exception.what();
+        error = rust::String::lossy(
+            recorded.empty() ? "OpenImageIO could not allocate the deep samples"
+                             : recorded.c_str());
+        return false;
     }
 }
 
@@ -461,5 +512,65 @@ void
 deepdata_occlusion_cull(DeepData& deepdata, int64_t pixel)
 {
     deepdata.occlusion_cull(pixel);
+}
+
+// The order and alpha checks build per-pixel tables, which can throw
+// std::bad_alloc, and cxx gives these functions no Result to carry it. An
+// order check that cannot run answers that the order matters, so the caller
+// refuses rather than answers from an unsorted pixel.
+bool
+deepdata_opaque_z_depends_on_order(const DeepData& deepdata, int64_t pixel)
+{
+    try {
+        return deep_guard::opaque_z_depends_on_order(deepdata, pixel);
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
+bool
+deepdata_occlusion_cull_depends_on_order(const DeepData& deepdata,
+                                         int64_t pixel)
+{
+    try {
+        return deep_guard::occlusion_cull_depends_on_order(deepdata, deepdata,
+                                                           pixel);
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
+rust::String
+deepdata_merge_layer_alpha_conflict(const DeepData& deepdata, int64_t pixel,
+                                    const DeepData& src, int64_t srcpixel)
+{
+    try {
+        const std::string conflict = deep_guard::merge_layer_alpha_conflict(
+            deepdata, deep_guard::mispaired_alphas(deepdata), deepdata, pixel,
+            src, srcpixel);
+        return rust::String::lossy(conflict.c_str());
+    } catch (const std::exception& exception) {
+        return rust::String::lossy(
+            (std::string("the layer alphas could not be checked: ")
+             + exception.what())
+                .c_str());
+    }
+}
+
+rust::String
+deepdata_layer_alpha_conflict(const DeepData& layout, const DeepData& values,
+                              int64_t pixel, int touched, float depth)
+{
+    try {
+        const std::string conflict = deep_guard::layer_alpha_conflict(
+            layout, deep_guard::mispaired_alphas(layout), values, pixel,
+            static_cast<deep_guard::Touched>(touched), depth);
+        return rust::String::lossy(conflict.c_str());
+    } catch (const std::exception& exception) {
+        return rust::String::lossy(
+            (std::string("the layer alphas could not be checked: ")
+             + exception.what())
+                .c_str());
+    }
 }
 }  // namespace oiio

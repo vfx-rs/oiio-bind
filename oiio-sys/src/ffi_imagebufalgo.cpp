@@ -1,4 +1,5 @@
 #include "ffi_imagebufalgo.h"
+#include "ffi_deep_guard.h"
 #include "ffi_version.h"
 #include "oiio-sys/src/imagebufalgo.rs.h"
 
@@ -336,14 +337,36 @@ refuse_deep_mismatch(ImageBuf& dst, const ImageBuf& a, const ImageBuf& b,
 // The deep compositing operations need every image deep, and OpenImageIO
 // asserts rather than erroring when a destination it allocated does not come
 // out deep. These say so before it can.
+// A deep buffer backed by a file reads its pixels on first use. When that
+// read fails, the spec still says deep but the DeepData was never
+// initialised, and its channel queries (Z_channel, A_channel and the rest,
+// deepdata.cpp:248-277) dereference a null implementation. The guards here
+// ask those questions before OpenImageIO runs, so they ask first whether
+// there is anything to ask. deepdata() runs the deferred read.
+bool
+refuse_unread_deep(ImageBuf& dst, const ImageBuf& image, const char* operation,
+                   const char* which)
+{
+    if (!image.deep())
+        return false;
+    const OIIO::DeepData* deep = image.deepdata();
+    if (deep && deep->initialized())
+        return false;
+    const std::string why = image.geterror();
+    dst.errorfmt("{}: the {}'s deep pixels could not be read{}{}", operation,
+                 which, why.empty() ? "" : ": ", why);
+    return true;
+}
+
 bool
 require_deep(ImageBuf& dst, const ImageBuf& image, const char* operation,
              const char* which)
 {
-    if (image.deep())
-        return false;
-    dst.errorfmt("{}: the {} is not a deep image", operation, which);
-    return true;
+    if (!image.deep()) {
+        dst.errorfmt("{}: the {} is not a deep image", operation, which);
+        return true;
+    }
+    return refuse_unread_deep(dst, image, operation, which);
 }
 
 bool
@@ -2053,9 +2076,69 @@ imagebufalgo_text_size(const rust::Str text, int fontsize,
     return measured;
 }
 
+namespace {
+
+// The pixels a deep operation will walk, worked out the way IBAprep works
+// them out (imagebufalgo.cpp:125-180 at v3.2.3.0): an allocated destination's
+// window, cut to the region if there is one, and otherwise the region or the
+// union of the inputs, which is what an empty destination is allocated to. A
+// single-input operation passes its input twice.
+ROI
+deep_region(const ImageBuf& dst, const ImageBuf& a, const ImageBuf& b,
+            const ROI& roi)
+{
+    if (dst.initialized())
+        return roi.defined() ? OIIO::roi_intersection(roi, dst.roi())
+                             : dst.roi();
+    return roi.defined() ? roi : OIIO::roi_union(a.roi(), b.roi());
+}
+
+// Visit every pixel of a region until `visit` returns true, and say whether
+// it did.
+template<typename Visit>
 bool
-imagebufalgo_flatten(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
-                     int nthreads)
+any_pixel(const ROI& region, Visit&& visit)
+{
+    for (int z = region.zbegin; z < region.zend; ++z)
+        for (int y = region.ybegin; y < region.yend; ++y)
+            for (int x = region.xbegin; x < region.xend; ++x)
+                if (visit(x, y, z))
+                    return true;
+    return false;
+}
+
+bool
+refuse_unallocated_deep(ImageBuf& dst, const ImageBuf& image,
+                        const char* operation, const char* which)
+{
+    std::string allocation;
+    if (deep_guard::materialise(image.deepdata(), allocation))
+        return false;
+    dst.errorfmt("{}: the {}'s deep samples could not be allocated: {}",
+                 operation, which, allocation);
+    return true;
+}
+
+}  // namespace
+
+// The guards below walk pixels and build per-pixel tables, which can throw
+// std::bad_alloc; these functions are called through cxx without a Result, so
+// an exception leaving them would end the process.
+template<typename Guarded>
+bool
+reporting_exceptions(ImageBuf& dst, const char* operation, Guarded&& guarded)
+{
+    try {
+        return guarded();
+    } catch (const std::exception& exception) {
+        dst.errorfmt("{}: {}", operation, exception.what());
+        return false;
+    }
+}
+
+static bool
+flatten_guarded(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
+                int nthreads)
 {
     if (refuse_empty_region(dst, src, roi, "flatten"))
         return false;
@@ -2070,7 +2153,67 @@ imagebufalgo_flatten(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
                      dst.nchannels(), src.nchannels());
         return false;
     }
+    if (refuse_unread_deep(dst, src, "flatten", "source"))
+        return false;
+    if (src.deep()) {
+        // flatten composites each pixel's samples in storage order, stops at
+        // the first opaque one (imagebufalgo_deep.cpp:58-61), and rescales the
+        // accumulated Z and Zback by the accumulated alpha before adding each
+        // sample's own (:66), so a pixel out of depth order comes out with the
+        // wrong colour and the wrong depth. OpenImageIO's own comment says it
+        // assumes sorted samples (:26). The one unsorted pixel whose answer
+        // does not depend on the order is a wholly transparent one flattened
+        // without its depth channels, and that is left alone.
+        const OIIO::DeepData& deep = *src.deepdata();
+        const int first = roi.defined() ? std::max(roi.chbegin, 0) : 0;
+        // IBAprep clamps the range to an allocated destination's channels
+        // (imagebufalgo.cpp:125-131), so a narrower one never receives Z.
+        int last = roi.defined() ? std::min(roi.chend, src.nchannels())
+                                 : src.nchannels();
+        if (dst.initialized())
+            last = std::min(last, dst.nchannels());
+        const auto requested = [&](int c) { return c >= first && c < last; };
+        const bool depth_requested = requested(deep.Z_channel())
+                                     || requested(deep.Zback_channel());
+        const int alphas[] = { deep.AR_channel(), deep.AG_channel(),
+                               deep.AB_channel() };
+        const ROI region = deep_region(dst, src, src, roi);
+        int at_x = 0, at_y = 0;
+        const bool unsorted = any_pixel(
+            OIIO::roi_intersection(region, src.roi()),
+            [&](int x, int y, int z) {
+                const int pixel = src.pixelindex(x, y, z, true);
+                if (pixel < 0 || deep_guard::is_sorted(deep, deep, pixel))
+                    return false;
+                at_x = x;
+                at_y = y;
+                if (depth_requested)
+                    return true;
+                for (int s = 0, n = deep.samples(pixel); s < n; ++s)
+                    for (int alpha : alphas)
+                        if (!(deep.deep_value(pixel, alpha, s) == 0.0f))
+                            return true;
+                return false;
+            });
+        if (unsorted) {
+            dst.errorfmt("flatten: the samples at {},{} are not sorted by "
+                         "depth, and flattening composites them in the order "
+                         "they are stored; sort them first with "
+                         "ImageBuf::sort_deep_samples",
+                         at_x, at_y);
+            return false;
+        }
+    }
     return OIIO::ImageBufAlgo::flatten(dst, src, roi, nthreads);
+}
+
+bool
+imagebufalgo_flatten(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
+                     int nthreads)
+{
+    return reporting_exceptions(dst, "flatten", [&] {
+        return flatten_guarded(dst, src, roi, nthreads);
+    });
 }
 
 bool
@@ -2090,29 +2233,286 @@ imagebufalgo_deepen(ImageBuf& dst, const ImageBuf& src, float zvalue,
     return OIIO::ImageBufAlgo::deepen(dst, src, zvalue, roi, nthreads);
 }
 
-bool
-imagebufalgo_deep_merge(ImageBuf& dst, const ImageBuf& a, const ImageBuf& b,
-                        bool occlusion_cull, const ROI& roi, int nthreads)
+
+// With no explicit region and an empty destination, IBAprep sizes the
+// destination to the union of the two inputs, the same shape
+// refuse_distant_pair bounds for the flat two-input operations. For deep
+// images the allocation succeeds and the walk over it runs for minutes.
+static bool
+refuse_distant_deep_pair(ImageBuf& dst, const ImageBuf& a, const ImageBuf& b,
+                         const ROI& roi, const char* operation)
+{
+    return !roi.defined() && !dst.initialized()
+           && refuse_distant_pair(dst, a, b, operation);
+}
+
+static bool
+deep_merge_guarded(ImageBuf& dst, const ImageBuf& a, const ImageBuf& b,
+                   bool occlusion_cull, const ROI& roi, int nthreads)
 {
     if (require_deep(dst, a, "deep_merge", "first image")
         || require_deep(dst, b, "deep_merge", "second image")
         || refuse_flat_destination(dst, "deep_merge")
-        || refuse_empty_region(dst, a, roi, "deep_merge"))
+        || refuse_empty_region(dst, a, roi, "deep_merge")
+        || refuse_distant_deep_pair(dst, a, b, roi, "deep_merge"))
+        return false;
+
+    // Images whose channels differ are refused by IBAprep, which requires the
+    // destination's names to equal both inputs' (imagebufalgo.cpp:339-360), so
+    // the checks below only look at images it will accept, and read every
+    // pixel through the first image's channel table.
+    if (a.nchannels() == b.nchannels()) {
+        const OIIO::DeepData& layout = *a.deepdata();
+        const OIIO::DeepData& adeep  = *a.deepdata();
+        const OIIO::DeepData& bdeep  = *b.deepdata();
+        const std::vector<deep_guard::AlphaPairing> pairs
+            = deep_guard::mispaired_alphas(layout);
+        std::string conflict;
+        bool unsorted = false;
+        int at_x = 0, at_y = 0;
+        // Only a pixel one of the images covers can hold samples, so the
+        // walk covers each image's window rather than their bounding box.
+        const ROI region = deep_region(dst, a, b, roi);
+        const auto visit = [&](int x, int y, int z) {
+            const int apixel   = a.pixelindex(x, y, z, true);
+            const int bpixel   = b.pixelindex(x, y, z, true);
+            const int asamples = adeep.samples(apixel);
+            const int bsamples = bdeep.samples(bpixel);
+            at_x = x;
+            at_y = y;
+            if (asamples > 0 && bsamples > 0) {
+                // Both hold samples, so merge_deep_pixels splits and merges
+                // them, scaling each colour by the alpha DeepData::init paired
+                // it with. See deep_guard::mispaired_alphas.
+                conflict = deep_guard::merge_layer_alpha_conflict(
+                    layout, pairs, adeep, apixel, bdeep, bpixel);
+                return !conflict.empty();
+            }
+            // Only one holds samples. merge_deep_pixels then returns before
+            // its sort (deepdata.cpp:1167-1174), and the occlusion cull that
+            // follows (imagebufalgo_deep.cpp:352-353) stops at the first
+            // opaque sample in storage order.
+            if (occlusion_cull && (asamples > 0 || bsamples > 0)) {
+                unsorted = asamples > 0
+                               ? deep_guard::occlusion_cull_depends_on_order(
+                                     layout, adeep, apixel)
+                               : deep_guard::occlusion_cull_depends_on_order(
+                                     layout, bdeep, bpixel);
+                return unsorted;
+            }
+            return false;
+        };
+        (void)(any_pixel(OIIO::roi_intersection(region, a.roi()), visit)
+               || any_pixel(OIIO::roi_intersection(region, b.roi()),
+                            [&](int x, int y, int z) {
+                                return a.pixelindex(x, y, z, true) < 0
+                                       && visit(x, y, z);
+                            }));
+        if (!conflict.empty()) {
+            dst.errorfmt("deep_merge: at {},{}: {}", at_x, at_y, conflict);
+            return false;
+        }
+        if (unsorted) {
+            dst.errorfmt("deep_merge: the samples at {},{} are not sorted by "
+                         "depth, and the occlusion cull keeps different ones "
+                         "depending on their order; sort them first with "
+                         "ImageBuf::sort_deep_samples, or merge without "
+                         "culling",
+                         at_x, at_y);
+            return false;
+        }
+    }
+
+    // The second image's pixels reach copy_deep_pixel and copy_deep_sample.
+    // See deep_guard::materialise. The first is copied with copy_deep, which
+    // reads through deep_value (imagebufalgo_copy.cpp:206-215) and already
+    // reads missing storage as zeros, so it is left as it is.
+    if (refuse_unallocated_deep(dst, b, "deep_merge", "second image"))
         return false;
     return OIIO::ImageBufAlgo::deep_merge(dst, a, b, occlusion_cull, roi,
                                           nthreads);
+}
+
+static bool
+deep_holdout_guarded(ImageBuf& dst, const ImageBuf& src,
+                     const ImageBuf& holdout, const ROI& roi, int nthreads)
+{
+    if (require_deep(dst, src, "deep_holdout", "source")
+        || require_deep(dst, holdout, "deep_holdout", "holdout")
+        || refuse_flat_destination(dst, "deep_holdout")
+        || refuse_unread_deep(dst, dst, "deep_holdout", "destination")
+        || refuse_empty_region(dst, src, roi, "deep_holdout")
+        || refuse_distant_deep_pair(dst, src, holdout, roi, "deep_holdout"))
+        return false;
+
+    const auto empty = [](const ROI& r) {
+        return r.xend <= r.xbegin || r.yend <= r.ybegin || r.zend <= r.zbegin;
+    };
+    const ROI region = deep_region(dst, src, holdout, roi);
+
+    // deep_holdout copies whole source pixels with copy_deep_pixel, which
+    // refuses a destination with another channel count before writing
+    // anything (deepdata.cpp:922-926). 3.2 then returns false with no message
+    // (imagebufalgo_deep.cpp:413-415); 3.1 ignores the failure and returns an
+    // image with no samples. A destination that misses the source entirely
+    // has no pixel copied and is left alone, as OpenImageIO leaves it.
+    if (dst.initialized() && dst.nchannels() != src.nchannels()
+        && !empty(OIIO::roi_intersection(region, src.roi()))) {
+        dst.errorfmt("deep_holdout: the destination is allocated with {} "
+                     "channels and the source has {}; deep_holdout copies "
+                     "whole source pixels, so pass an empty destination or "
+                     "one with the source's channels",
+                     dst.nchannels(), src.nchannels());
+        return false;
+    }
+
+    // Every source pixel the holdout covers is truncated in storage order
+    // and split at the holdout's opaque frontier, by the destination's
+    // channel table, which is the source's when the destination is empty.
+    {
+        const OIIO::DeepData& layout = dst.initialized()
+                                           ? *dst.deepdata()
+                                           : *src.deepdata();
+        const OIIO::DeepData& sdeep  = *src.deepdata();
+        const OIIO::DeepData& hdeep  = *holdout.deepdata();
+        const std::vector<deep_guard::AlphaPairing> pairs
+            = deep_guard::mispaired_alphas(layout);
+        const char* unsorted   = nullptr;
+        std::string conflict;
+        int at_x = 0, at_y = 0;
+        any_pixel(OIIO::roi_intersection(OIIO::roi_intersection(region,
+                                                                src.roi()),
+                                         holdout.roi()),
+                  [&](int x, int y, int z) {
+            const int spixel = src.pixelindex(x, y, z, true);
+            const int hpixel = holdout.pixelindex(x, y, z, true);
+            if (spixel < 0 || hpixel < 0)
+                return false;
+            at_x = x;
+            at_y = y;
+            // The frontier is the holdout's opaque_z, which stops at the
+            // first opaque sample in storage order.
+            if (deep_guard::opaque_z_depends_on_order(hdeep, hpixel)) {
+                unsorted = "holdout";
+                return true;
+            }
+            const float frontier = hdeep.opaque_z(hpixel);
+            if (deep_guard::holdout_depends_on_order(layout, sdeep, spixel,
+                                                     frontier)) {
+                unsorted = "source";
+                return true;
+            }
+            conflict = deep_guard::layer_alpha_conflict(
+                layout, pairs, sdeep, spixel,
+                deep_guard::Touched::spanning_depth, frontier);
+            return !conflict.empty();
+        });
+        if (unsorted) {
+            dst.errorfmt("deep_holdout: the {}'s samples at {},{} are not "
+                         "sorted by depth, and holding out depends on their "
+                         "order; sort them first with "
+                         "ImageBuf::sort_deep_samples",
+                         unsorted, at_x, at_y);
+            return false;
+        }
+        if (!conflict.empty()) {
+            dst.errorfmt("deep_holdout: at {},{}: {}", at_x, at_y, conflict);
+            return false;
+        }
+    }
+
+    // The source's pixels reach copy_deep_pixel. See
+    // deep_guard::materialise. The holdout is only read through opaque_z and
+    // deep_value, which already read missing storage as zeros.
+    if (refuse_unallocated_deep(dst, src, "deep_holdout", "source"))
+        return false;
+
+    // The holdout's other channels are not read, and the crate documents it
+    // as free to have a layout of its own. But IBAprep gives an empty
+    // destination as many channels as the widest input
+    // (imagebufalgo.cpp:194-198), and a destination wider than the source
+    // fails every copy_deep_pixel above. So an empty destination is sized
+    // here as IBAprep would size it from the source alone: the same region
+    // and full window (:160-180), the source's specification, float when the
+    // two inputs' formats differ (:236-238), no tiles (:245-247), and no
+    // stale hash of the source's pixels (:280-287). IBAprep then keeps it as
+    // it is.
+    if (!dst.initialized() && holdout.nchannels() > src.nchannels()) {
+        ROI full = roi.defined() ? src.roi_full()
+                                 : OIIO::roi_union(src.roi_full(),
+                                                   holdout.roi_full());
+        ImageSpec spec = src.spec();
+        if (src.spec().format != holdout.spec().format)
+            spec.set_format(OIIO::TypeDesc::FLOAT);
+        spec.tile_width  = 0;
+        spec.tile_height = 0;
+        spec.tile_depth  = 0;
+        OIIO::set_roi(spec, region);
+        OIIO::set_roi_full(spec, full);
+        spec.erase_attribute("oiio:SHA-1");
+        std::string description = spec.get_string_attribute(
+            "ImageDescription");
+        if (description.size()) {
+            OIIO::Strutil::excise_string_after_head(description,
+                                                    "oiio:SHA-1=");
+            spec.attribute("ImageDescription", description);
+        }
+        dst.reset(spec);
+    }
+
+    if (!OIIO::ImageBufAlgo::deep_holdout(dst, src, holdout, roi, nthreads))
+        return false;
+
+    // A sample whose Z is exactly the frontier and whose Zback lies past it
+    // is wholly behind the holdout. The first discard pass keeps it, since it
+    // tests Z > frontier (imagebufalgo_deep.cpp:423-428), and the pass that
+    // tests Zback runs only when the split found something to split
+    // (:430-437). This runs that second pass on every pixel deep_holdout
+    // wrote. Where it already ran it changes nothing, and without a Zback
+    // channel Zback_channel() is Z, so it repeats the first pass. Pixels the
+    // source does not cover are skipped, as deep_holdout skips them.
+    OIIO::DeepData& ddeep       = *dst.deepdata();
+    const OIIO::DeepData& hdeep = *holdout.deepdata();
+    const int zback       = ddeep.Zback_channel();
+    const ROI written = roi.defined() ? OIIO::roi_intersection(roi, dst.roi())
+                                      : dst.roi();
+    any_pixel(OIIO::roi_intersection(OIIO::roi_intersection(written,
+                                                            src.roi()),
+                                     holdout.roi()),
+              [&](int x, int y, int z) {
+                  const int dpixel = dst.pixelindex(x, y, z, true);
+                  const int hpixel = holdout.pixelindex(x, y, z, true);
+                  if (src.pixelindex(x, y, z, true) < 0 || dpixel < 0
+                      || hpixel < 0)
+                      return false;
+                  const float frontier = hdeep.opaque_z(hpixel);
+                  for (int s = 0, n = ddeep.samples(dpixel); s < n; ++s) {
+                      if (ddeep.deep_value(dpixel, zback, s) > frontier) {
+                          ddeep.set_samples(dpixel, s);
+                          break;
+                      }
+                  }
+                  return false;
+              });
+    return true;
+}
+
+bool
+imagebufalgo_deep_merge(ImageBuf& dst, const ImageBuf& a, const ImageBuf& b,
+                        bool occlusion_cull, const ROI& roi, int nthreads)
+{
+    return reporting_exceptions(dst, "deep_merge", [&] {
+        return deep_merge_guarded(dst, a, b, occlusion_cull, roi, nthreads);
+    });
 }
 
 bool
 imagebufalgo_deep_holdout(ImageBuf& dst, const ImageBuf& src,
                           const ImageBuf& holdout, const ROI& roi, int nthreads)
 {
-    if (require_deep(dst, src, "deep_holdout", "source")
-        || require_deep(dst, holdout, "deep_holdout", "holdout")
-        || refuse_flat_destination(dst, "deep_holdout")
-        || refuse_empty_region(dst, src, roi, "deep_holdout"))
-        return false;
-    return OIIO::ImageBufAlgo::deep_holdout(dst, src, holdout, roi, nthreads);
+    return reporting_exceptions(dst, "deep_holdout", [&] {
+        return deep_holdout_guarded(dst, src, holdout, roi, nthreads);
+    });
 }
 
 // The binomial branch of make_kernel sizes its tap arrays from the raw float
@@ -3246,6 +3646,12 @@ imagebufalgo_paste(ImageBuf& dst, int xbegin, int ybegin, int zbegin,
         // prints one: 25 in a single CI run that reported success throughout.
         // Doing the reset here leaves the assertion looking at the deep
         // destination it expects.
+        //
+        // Separately from all three, deep_paste_ copies each source pixel
+        // with copy_deep_pixel, which crashes on a source whose samples were
+        // counted but never written. See deep_guard::materialise.
+        if (refuse_unallocated_deep(dst, src, "paste", "source"))
+            return false;
         if (!dst.initialized()) {
             // Both windows take the destination region, which is what
             // IBAprep does for the flat path (imagebufalgo.cpp:252, :233) and

@@ -701,3 +701,18 @@ fn make_writable_promotes_a_file_backed_image() {
     assert!(pixels.iter().all(|&value| value == 0.0));
     assert_ne!(pixels, written);
 }
+
+/// `set_pixel_at` addresses z = 0, and OpenImageIO skips a pixel that does not
+/// exist (`setpixel_`, `imagebuf.cpp:2665` at v3.2.3.0). On a volume whose z
+/// window excludes 0 every write was dropped and reported as done.
+#[test]
+fn a_pixel_write_outside_the_z_window_is_refused() {
+    let spec = ImageSpec::new(4, 4, 3, PixelFormat::F32)
+        .unwrap()
+        .with_origin([0, 0, 5]);
+    let mut buffer = ImageBuf::new(&spec).unwrap();
+    let error = buffer
+        .set_pixel_at(1, 1, &[1.0, 1.0, 1.0])
+        .expect_err("a write to a z plane the image does not have");
+    assert!(error.to_string().contains("z window"), "{error}");
+}

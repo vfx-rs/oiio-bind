@@ -607,8 +607,10 @@ fn text_metrics(size: u32, shadow: u32) -> Result<(i32, i32)> {
 /// OpenImageIO's documented behaviour.
 ///
 /// The compositing assumes each pixel's samples are sorted and do not overlap.
-/// OpenImageIO says so itself, in a comment on the code; a file that does not
-/// satisfy that gives a wrong answer rather than an error.
+/// OpenImageIO says so itself, in a comment on the code. A pixel whose samples
+/// are out of depth order is refused; put it in order with
+/// [`ImageBuf::sort_deep_samples`]. Samples that overlap in depth still give a
+/// wrong answer rather than an error.
 pub fn flatten(dst: &mut ImageBuf, src: &ImageBuf, roi: Option<Roi>) -> Result<()> {
     let roi = region_in(roi, dst)?;
     let succeeded = unsafe {
@@ -654,6 +656,13 @@ pub fn deepen(dst: &mut ImageBuf, src: &ImageBuf, z_value: f32, roi: Option<Roi>
 /// All three images must be deep and must have the same channels, in the same
 /// order and by the same names.
 ///
+/// Where only one image has samples at a pixel, OpenImageIO culls it without
+/// sorting it first, so with `occlusion_cull` a pixel whose samples are out of
+/// depth order, in a way that changes what the cull keeps, is refused; put it
+/// in order with [`ImageBuf::sort_deep_samples`]. A layer whose colour
+/// OpenImageIO would split or combine by another layer's alpha is refused, as
+/// [`DeepImage::split_samples`](crate::DeepImage::split_samples) describes.
+///
 /// This is expensive: the pass that reserves room is quadratic in the number of
 /// samples per pixel and runs on one thread, so a dense volumetric image is
 /// slow in a way nothing in the signature suggests.
@@ -686,9 +695,15 @@ pub fn deep_merge(
 /// Only `holdout`'s depths and alpha matter; its other channels are not read,
 /// and it need not share `src`'s channel layout. If `holdout` has no alpha,
 /// OpenImageIO quietly uses its nearest sample instead of a real opacity
-/// frontier, which is a different operation than the one asked for.
+/// frontier, which is a different operation than the one asked for. An
+/// allocated destination must have `src`'s channel count, since whole source
+/// pixels are copied into it.
 ///
-/// As with [`flatten`], the samples are assumed sorted by depth.
+/// OpenImageIO discards in storage order, so a source or holdout pixel whose
+/// samples are out of depth order, in a way that changes the answer, is
+/// refused; put it in order with [`ImageBuf::sort_deep_samples`]. A layer
+/// whose colour OpenImageIO would split by another layer's alpha is refused,
+/// as [`DeepImage::split_samples`](crate::DeepImage::split_samples) describes.
 pub fn deep_holdout(
     dst: &mut ImageBuf,
     src: &ImageBuf,

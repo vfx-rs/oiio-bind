@@ -933,6 +933,70 @@ impl ImageBuf {
         Ok(())
     }
 
+    /// Sort one pixel's samples by depth, front to back.
+    ///
+    /// [`algo::deep_holdout`](crate::algo::deep_holdout) and a culling
+    /// [`algo::deep_merge`](crate::algo::deep_merge) refuse a pixel whose
+    /// samples are out of depth order where that changes the answer, and
+    /// [`algo::flatten`](crate::algo::flatten) refuses nearly any such pixel;
+    /// this is how to put them in order. The order is OpenImageIO's: by `Z`,
+    /// then by `Zback`, keeping the stored order of samples that tie on both.
+    ///
+    /// Needs a `Z` channel, and refuses a pixel whose samples exceed
+    /// OpenImageIO's per-call stack scratch, as
+    /// [`DeepImage::sort_samples`](crate::DeepImage::sort_samples) does: the
+    /// sort copies the whole pixel through `alloca`, which no error path can
+    /// survive.
+    pub fn sort_deep_samples(&mut self, x: i32, y: i32) -> Result<()> {
+        const OPERATION: &str = "sort deep samples";
+        self.require_deep(OPERATION)?;
+        let pixel = sys::imagebuf::imagebuf_pixelindex(self.inner(), x, y, 0, true);
+        if pixel < 0 {
+            return Err(Error::operation(
+                OPERATION,
+                format!("{x},{y} is outside the data window"),
+            ));
+        }
+        // SAFETY: a deep ImageBuf owns its DeepData for as long as it lives,
+        // and the exclusive borrow of self keeps anything else from reaching
+        // it while this runs. The pointer is checked for null before use.
+        let deep = unsafe { sys::imagebuf::imagebuf_deepdata_mut(self.inner_mut()).as_mut() };
+        let Some(deep) = deep else {
+            return Err(Error::operation(
+                OPERATION,
+                "the image has no deep data".to_owned(),
+            ));
+        };
+        // A file-backed buffer reads its pixels on first use, which the call
+        // above ran. If that read failed, the spec still says deep but the
+        // DeepData was never initialised, and its channel queries would
+        // dereference a null implementation.
+        if !sys::deepdata::deepdata_initialized(deep) {
+            let why = self.take_error();
+            return Err(Error::operation(
+                OPERATION,
+                if why.is_empty() {
+                    "the deep pixels could not be read".to_owned()
+                } else {
+                    format!("the deep pixels could not be read: {why}")
+                },
+            ));
+        }
+        // SAFETY: DeepData is a C++ object that is never moved out of here.
+        let mut deep = unsafe { std::pin::Pin::new_unchecked(deep) };
+        if sys::deepdata::deepdata_z_channel(&deep) < 0 {
+            return Err(Error::operation(
+                OPERATION,
+                "the image has no Z channel".to_owned(),
+            ));
+        }
+        let pixel = i64::from(pixel);
+        let samples = sys::deepdata::deepdata_samples(&deep, pixel).max(0) as u64;
+        crate::deep::require_stack_scratch(&deep, OPERATION, samples)?;
+        sys::deepdata::deepdata_sort(deep.as_mut(), pixel);
+        Ok(())
+    }
+
     /// Reject a coordinate outside the data window.
     fn require_inside(&self, operation: &'static str, x: i32, y: i32) -> Result<()> {
         let spec = self.spec()?;
@@ -946,10 +1010,8 @@ impl ImageBuf {
             && y >= origin_y
             && (i64::from(x) - i64::from(origin_x)) < i64::from(width)
             && (i64::from(y) - i64::from(origin_y)) < i64::from(height);
-        if inside {
-            Ok(())
-        } else {
-            Err(Error::operation(
+        if !inside {
+            return Err(Error::operation(
                 operation,
                 format!(
                     "{x},{y} is outside the data window {origin_x},{origin_y} \
@@ -957,8 +1019,28 @@ impl ImageBuf {
                     origin_x + width as i32,
                     origin_y + height as i32
                 ),
-            ))
+            ));
         }
+        // Every caller addresses z = 0. A volume whose z window excludes it
+        // has no such pixel, and the setters behind these calls index it
+        // unchecked: ImageBuf::set_deep_samples (`imagebuf.cpp:2959-2965` at
+        // v3.2.3.0) hands DeepData::set_samples an index it then drops, and
+        // setpixel skips a pixel that does not exist (`:2665`). Either way
+        // the write is reported as done and never happens.
+        let [_, _, origin_z] = spec.origin();
+        let [_, _, depth] = spec.dimensions();
+        let z_inside = origin_z <= 0 && -i64::from(origin_z) < i64::from(depth);
+        if !z_inside {
+            return Err(Error::operation(
+                operation,
+                format!(
+                    "this image's z window is {origin_z} to {}, which does not \
+                     hold the z = 0 plane this call addresses",
+                    i64::from(origin_z) + i64::from(depth)
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Refuse a deep image where flat pixels are expected.

@@ -716,3 +716,202 @@ fn deep_streaming_is_refused_out_of_order_or_mis_shaped() {
     );
     input.close().unwrap();
 }
+
+/// A 1x1 deep image with the given channel names whose one pixel holds the
+/// given samples, each a full set of channel values in channel order.
+fn deep_pixel(names: &[&str], samples: &[&[f32]]) -> DeepImage {
+    let spec = ImageSpec::new(1, 1, names.len() as u32, PixelFormat::F32)
+        .unwrap()
+        .with_channel_names(names.to_vec())
+        .unwrap()
+        .as_deep();
+    let mut deep = DeepImage::new(&spec).unwrap();
+    deep.set_sample_count(0, 0, samples.len() as u32).unwrap();
+    for (s, values) in samples.iter().enumerate() {
+        for (c, &value) in values.iter().enumerate() {
+            deep.set_value(0, 0, c as u32, s as u32, value).unwrap();
+        }
+    }
+    deep
+}
+
+/// An R,G,B,A,Z deep image whose one pixel has `samples` samples counted and
+/// no value ever written, so its sample storage has not been allocated.
+fn counted_but_unwritten(samples: u32) -> DeepImage {
+    let spec = ImageSpec::new(1, 1, 5, PixelFormat::F32)
+        .unwrap()
+        .with_channel_names(["R", "G", "B", "A", "Z"])
+        .unwrap()
+        .as_deep();
+    let mut deep = DeepImage::new(&spec).unwrap();
+    deep.set_sample_count(0, 0, samples).unwrap();
+    deep
+}
+
+/// Merging into an empty pixel copied the source pixel with `memcpy` from
+/// storage that was never allocated: an access violation.
+#[test]
+fn merging_samples_that_were_never_written_into_an_empty_pixel_reads_them_as_zero() {
+    let src = counted_but_unwritten(2);
+    let mut dst = counted_but_unwritten(0);
+    dst.merge_pixel_from(0, 0, &src, 0, 0).unwrap();
+    assert_eq!(dst.sample_count(0, 0).unwrap(), 2);
+    assert_eq!(dst.samples(0, 0, 4).unwrap(), vec![0.0, 0.0]);
+}
+
+/// Merging into a non-empty pixel grew it first and then failed to copy the
+/// source's samples into the room it made, leaving whatever the room held.
+/// Here that is two samples this pixel had erased, still in its capacity.
+#[test]
+fn merging_samples_that_were_never_written_does_not_resurrect_erased_ones() {
+    let mut dst = deep_pixel(
+        &["R", "G", "B", "A", "Z"],
+        &[
+            &[0.0, 0.0, 0.0, 0.5, 5.0],
+            &[0.0, 0.0, 0.0, 0.5, 7.0],
+            &[0.0, 0.0, 0.0, 0.5, 8.0],
+        ],
+    );
+    dst.set_sample_count(0, 0, 1).unwrap(); // keeps Z=5; 7 and 8 linger in capacity
+    let src = counted_but_unwritten(2);
+
+    dst.merge_pixel_from(0, 0, &src, 0, 0).unwrap();
+    let z = dst.samples(0, 0, 4).unwrap();
+    // The two zero-depth samples overlap exactly and merge into one.
+    assert_eq!(z, vec![0.0, 5.0], "erased samples came back: {z:?}");
+}
+
+/// `opaque_z` and `occlusion_cull` both stop at the first opaque sample in
+/// storage order (`deepdata.cpp:1240-1250` and `:1263-1274` at v3.2.3.0).
+/// Sorting orders by Z and then by Zback, so a tie on Z counts too.
+#[test]
+fn the_opacity_queries_need_sorted_samples() {
+    // Stored far first: opaque at Z=10, then opaque at Z=2.
+    let names = ["R", "G", "B", "A", "Z"];
+    let far_first = || {
+        deep_pixel(
+            &names,
+            &[&[0.0, 0.0, 0.0, 1.0, 10.0], &[0.0, 0.0, 0.0, 1.0, 2.0]],
+        )
+    };
+    let refused = |error: Error| {
+        assert!(
+            error.to_string().contains("sort_samples"),
+            "unexpected message: {error}"
+        )
+    };
+
+    let deep = far_first();
+    match deep.opaque_depth(0, 0) {
+        Err(error) => refused(error),
+        Ok(depth) => assert_eq!(depth, Some(2.0)),
+    }
+    let mut deep = far_first();
+    match deep.occlusion_cull_samples(0, 0) {
+        Err(error) => refused(error),
+        Ok(()) => assert_eq!(deep.samples(0, 0, 4).unwrap(), vec![2.0]),
+    }
+    deep.sort_samples(0, 0).unwrap();
+    assert_eq!(deep.opaque_depth(0, 0).unwrap(), Some(2.0));
+    deep.occlusion_cull_samples(0, 0).unwrap();
+    assert_eq!(deep.samples(0, 0, 4).unwrap(), vec![2.0]);
+
+    // Equal Z, with the farther Zback stored first.
+    let tied = ["A", "Z", "Zback"];
+    let deep = deep_pixel(&tied, &[&[1.0, 1.0, 10.0], &[1.0, 1.0, 2.0]]);
+    match deep.opaque_depth(0, 0) {
+        Err(error) => refused(error),
+        Ok(depth) => assert_eq!(depth, Some(2.0)),
+    }
+
+    // Where nothing is opaque the order cannot change the answer, and
+    // nothing is refused.
+    let mut clear = deep_pixel(&tied, &[&[0.5, 5.0, 5.0], &[0.5, 1.0, 1.0]]);
+    assert_eq!(clear.opaque_depth(0, 0).unwrap(), None);
+    clear.occlusion_cull_samples(0, 0).unwrap();
+    assert_eq!(clear.sample_count(0, 0).unwrap(), 2);
+}
+
+/// A layer's colour channel must split and merge with its own layer's alpha.
+/// OpenImageIO pairs `diffuse.R` with `diffuse.AR` if there is one and
+/// otherwise with the image's first alpha, never with `diffuse.A`
+/// (`deepdata.cpp:409-431` at v3.2.3.0). Premultiplied colour equal to its
+/// alpha must stay equal to it through every split and merge.
+#[test]
+fn deep_layers_split_and_merge_with_their_own_alpha() {
+    let names = ["A", "R", "Z", "Zback", "diffuse.A", "diffuse.R"];
+    let check = |deep: &DeepImage, colour: u32, alpha: u32, what: &str| {
+        for sample in 0..deep.sample_count(0, 0).unwrap() {
+            let a = deep.value(0, 0, alpha, sample).unwrap();
+            let c = deep.value(0, 0, colour, sample).unwrap();
+            assert!(
+                (c - a).abs() < 1e-5,
+                "{what}, sample {sample}: {c} against {a}"
+            );
+        }
+    };
+    let refused = |error: Error, channel: &str| {
+        assert!(
+            error.to_string().contains(channel),
+            "unexpected message: {error}"
+        )
+    };
+
+    // Split: the main A is opaque and diffuse.A is not.
+    let mut deep = deep_pixel(&names, &[&[1.0, 1.0, 0.0, 2.0, 0.5, 0.5]]);
+    match deep.split_samples(0, 0, 1.0) {
+        Err(error) => refused(error, "diffuse.R"),
+        Ok(split) => {
+            assert!(split);
+            check(&deep, 5, 4, "split");
+        }
+    }
+
+    // The mirror: a layer's alpha comes first, so OpenImageIO takes it as
+    // the image's alpha and pairs the root R with it.
+    let mirrored = ["diffuse.A", "diffuse.R", "Z", "Zback", "A", "R"];
+    let mut deep = deep_pixel(&mirrored, &[&[1.0, 1.0, 0.0, 2.0, 0.5, 0.5]]);
+    match deep.split_samples(0, 0, 1.0) {
+        Err(error) => refused(error, "\"R\""),
+        Ok(split) => {
+            assert!(split);
+            check(&deep, 5, 4, "mirrored split");
+        }
+    }
+
+    // Merging two samples that overlap exactly.
+    let overlapping: &[&[f32]] = &[
+        &[1.0, 1.0, 0.0, 2.0, 0.5, 0.5],
+        &[1.0, 1.0, 0.0, 2.0, 0.5, 0.5],
+    ];
+    let mut deep = deep_pixel(&names, overlapping);
+    match deep.merge_overlap_samples(0, 0) {
+        Err(error) => refused(error, "diffuse.R"),
+        Ok(()) => {
+            assert_eq!(deep.sample_count(0, 0).unwrap(), 1);
+            check(&deep, 5, 4, "merged overlaps");
+        }
+    }
+
+    // And merging one image's pixel into another's, which does both.
+    let mut deep = deep_pixel(&names, &overlapping[..1]);
+    let other = deep_pixel(&names, &overlapping[..1]);
+    match deep.merge_pixel_from(0, 0, &other, 0, 0) {
+        Err(error) => refused(error, "diffuse.R"),
+        Ok(()) => check(&deep, 5, 4, "merged pixels"),
+    }
+
+    // Where the layer's alpha holds the same values as the one OpenImageIO
+    // uses, its answer is right, and nothing is refused.
+    let mut agreeing = deep_pixel(&names, &[&[0.5, 0.5, 0.0, 2.0, 0.5, 0.5]]);
+    assert!(agreeing.split_samples(0, 0, 1.0).unwrap());
+    check(&agreeing, 5, 4, "agreeing split");
+    // And samples nothing splits or combines are not refused whatever their
+    // alphas.
+    let mut untouched = deep_pixel(&names, &[&[1.0, 1.0, 0.0, 2.0, 0.5, 0.5]]);
+    assert!(!untouched.split_samples(0, 0, 5.0).unwrap());
+    let far = deep_pixel(&names, &[&[1.0, 1.0, 5.0, 6.0, 0.5, 0.5]]);
+    untouched.merge_pixel_from(0, 0, &far, 0, 0).unwrap();
+    assert_eq!(untouched.samples(0, 0, 2).unwrap(), vec![0.0, 5.0]);
+    check(&untouched, 5, 4, "merged without touching");
+}
