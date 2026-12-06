@@ -27,14 +27,17 @@
 // refuse_* helper. Guards that look identical can be waiting on different
 // fixes, or on none, and the set of call sites one upstream fix covers changes
 // without notice. refuse_wide_destination is the worked example:
-// ffi_imagebufalgo.cpp reads it at ten call sites (resize, fit, st_warp, the
-// four mad shims, invert, clamp and contrast_remap) and gates none of them.
-// When PR #5664 was first opened it clamped two kernels. It now passes
-// IBAprep_CLAMP_MUTUAL_NCHANNELS at fourteen IBAprep call sites and rewrites resize_'s
-// channel loops, so one fix went from covering none of those ten call sites to
-// covering nine of them while keeping its number. A predicate inside the
-// helper would have relaxed all ten on the strength of whichever revision of
-// that PR it happened to be written against.
+// ffi_imagebufalgo.cpp used to read it at ten call sites (resize, fit,
+// st_warp, the four mad shims, invert, clamp and contrast_remap). Nine of them
+// now go through refuse_wide_destination_before_5664, each measured on
+// v3.2.3.0. fit no longer refuses at all: it replaces a pre-allocated
+// destination with one shaped like the source at every supported tag, so it
+// never had the defect. When PR #5664 was first opened it clamped two
+// kernels. It now passes IBAprep_CLAMP_MUTUAL_NCHANNELS at fourteen IBAprep
+// call sites and rewrites resize_'s channel loops, so one fix went from
+// covering none of those call sites to covering nine of them while keeping
+// its number. A predicate inside the helper would have relaxed them all on the
+// strength of whichever revision of that PR it happened to be written against.
 //
 // ADDING A PREDICATE. Name the upstream issue and PR, and give the threshold as
 // the first RELEASE that carries the fix, not the commit that made it. A fix on
@@ -73,6 +76,21 @@ library_version()
 // replace this with the release that carries it.
 inline constexpr int NOT_YET_IN_ANY_RELEASE = OIIO_MAKE_VERSION(99, 0, 0);
 
+// Whether the loaded library is a 3.2 release at or after 3.2.`patch`.
+//
+// Bounded above on purpose. `main` was relabelled 3.3.0.0 on 2026-09-04,
+// weeks before any of the fixes below merged, so a 3.3 development build
+// reports 30300 and satisfies every `>=` threshold while lacking them. A 3.3
+// library therefore keeps every guard, which is the behaviour from before
+// these predicates existed. tests/imageio_test.rs puts 3.3 outside the
+// supported range as well; when 3.3.0.0 ships, measure it and widen this.
+inline bool
+released_on_3_2_from(int patch)
+{
+    return library_version() >= OIIO_MAKE_VERSION(3, 2, patch)
+           && library_version() < OIIO_MAKE_VERSION(3, 3, 0);
+}
+
 // ---------------------------------------------------------------------------
 // One predicate per defect. Thresholds are first-released-in, not merged-in.
 // ---------------------------------------------------------------------------
@@ -88,8 +106,16 @@ inline constexpr int NOT_YET_IN_ANY_RELEASE = OIIO_MAKE_VERSION(99, 0, 0);
 // copy and circular_shift, then widened on PR #5664 with a measured table of
 // nine more operations plus mad itself.
 //
-// STATE at 2026-11-14: PR #5664 is OPEN at e74dc52da, 12 files, +373/-56, with
-// every check passing and no human review. It no longer adds a clamp per
+// SHIPPED in v3.2.3.0 (dev-3.2 a9dca10f2; main 8a21cac9f). Not on the 3.1 line.
+// Measured against a v3.2.3.0 build on 2026-12-05 with the crate's guards
+// absent: resize, st_warp, the four mad shapes, invert, clamp, contrast_remap
+// and copy each return true into a destination wider than the source, leave
+// the destination's extra channels exactly as they were, write the source's
+// channels exactly as a matched-width destination would get them, and read
+// nothing past the source. 3.2.2.0 and 3.1.12 read past the source on the same
+// calls.
+//
+// History, at 2026-11-14 while the PR was open: it no longer added a clamp per
 // kernel. It passes the pre-existing IBAprep_CLAMP_MUTUAL_NCHANNELS flag, which
 // add, sub, mul, div and most of pixelmath already passed, so the defect class
 // is better described as the operations that forgot a flag their siblings pass.
@@ -105,13 +131,12 @@ inline constexpr int NOT_YET_IN_ANY_RELEASE = OIIO_MAKE_VERSION(99, 0, 0);
 // resize path now goes through the flagged resize. The general warp_ kernel is
 // the one thing in the family the PR leaves alone.
 //
-// So this predicate stands for the class, not for copy. The ten ungated
-// refuse_wide_destination call sites listed above retire on the same fix, and
-// each has to be wired individually once measured against a release that
-// carries it. Note what this predicate does NOT cover, at the one call site
-// that reads it: copy's other refusal, of a source data window that does not
-// reach the allocated destination, waits on no upstream fix and is deliberately
-// left outside the gate.
+// So this predicate stands for the class, not for copy. The nine
+// refuse_wide_destination call sites listed above read it through
+// refuse_wide_destination_before_5664, and copy reads it directly on its
+// channel check only: copy's other refusal, of a source data window that does
+// not reach the allocated destination, waits on no upstream fix and is
+// deliberately left outside the gate.
 //
 // Two of the crate's refusals do not retire but become divergences, because the
 // fixed library defines what they refuse. They do not behave alike, so do not
@@ -124,7 +149,7 @@ inline constexpr int NOT_YET_IN_ANY_RELEASE = OIIO_MAKE_VERSION(99, 0, 0);
 inline bool
 library_clamps_mutual_channel_range()
 {
-    return library_version() >= NOT_YET_IN_ANY_RELEASE;
+    return released_on_3_2_from(3);
 }
 
 // `make_kernel("binomial", w, h)` sized its tap arrays from the odd-rounded
@@ -138,28 +163,26 @@ library_clamps_mutual_channel_range()
 // [1,3,3,1,0] to the correct [1,4,6,4,1]/16. The patch that merged is
 // byte-identical to the one measured, so those numbers still describe it.
 //
-// STATE at 2026-11-14: MERGED to main 2026-11-10 as 1ca3a9ed2 and cherry-picked
-// to dev-3.2 as 3a70c33d2. Absent from every tag, v3.2.2.0 included, read by
-// file content rather than by ancestry: the cherry-pick means the main SHA is
-// an ancestor of nothing on the release line. So the threshold stays here.
+// SHIPPED in v3.2.3.0 as 3a70c33d2 (main 1ca3a9ed2). Not on the 3.1 line.
+// Measured on v3.2.3.0: every extent succeeds and rounds up to the next odd
+// whole size, 4x4 and 4.5x4.5 giving the exact 5x5 binomial and 3x4 giving
+// 3x5, and unsharp_mask at an even width equals the call at the odd width it
+// rounds to.
 //
-// TWO THINGS TRAVEL WITH THIS THRESHOLD. The predicate has two readers, the
-// helper at ffi_imagebufalgo.cpp:2016 and an inlined copy in unsharp_mask at
-// :2091, and they must retire together. Four tests in
-// tests/binomial_kernel_test.rs assert the refusal with no version check and
-// fail the moment this clears: an_even_binomial_extent_is_refused,
-// a_fractional_binomial_extent_is_refused,
-// one_odd_and_one_even_extent_is_still_refused and
-// unsharp_mask_refuses_an_even_binomial_width_too. Retiring the refusal is also
-// a semantic decision rather than a relaxation, because the fixed library
-// rounds the extent up and odd: make_kernel("binomial", 4, 4) returns a 5x5
-// kernel rather than an error, which is what every other filter name already
-// does. The refusal's claim that the call can return a kernel of NaN stops
-// being true as well.
+// TWO THINGS TRAVEL WITH THIS THRESHOLD. The predicate has two readers in
+// ffi_imagebufalgo.cpp, the make_kernel helper and an inlined copy in
+// unsharp_mask, and they must move together. tests/binomial_kernel_test.rs
+// branches on the same threshold (common::released_on_3_2_from(3)) in
+// assert_rounds_up_or_is_refused and in
+// unsharp_mask_refuses_an_even_binomial_width_too, so a change here must change
+// those too. Clearing the refusal was a semantic decision rather than a
+// relaxation: the fixed library rounds the extent up and odd, so
+// make_kernel("binomial", 4, 4) returns a 5x5 kernel rather than an error,
+// which is what every other filter name already does.
 inline bool
 library_handles_even_binomial_kernels()
 {
-    return library_version() >= NOT_YET_IN_ANY_RELEASE;
+    return released_on_3_2_from(3);
 }
 
 // `ImageCache::get_image_info` on a UDIM pattern whose every tile is unreadable
@@ -231,16 +254,58 @@ library_escapes_udim_metacharacters()
 // branch every buffer this crate opens takes, because init_spec filled
 // m_nmiplevels only on its ImageCache branch.
 //
-// Fixed by PR #5437 and SHIPPED, which makes this the one worked example of a
-// threshold that is a real release rather than the sentinel. It landed on main
+// Fixed by PR #5437 and SHIPPED, the first threshold here that was a real
+// release rather than the sentinel. It landed on main
 // as ee1c64138 and reached the 3.2 line as the backport 76fca2633. Measured by
 // tag: `oiio:miplevels` appears 0 times in imagebuf.cpp at every tag up to and
 // including v3.2.1.3 and 5 times at v3.2.2.0, so 3.2.2.0 is the first release
-// that answers.
+// that answers. Nothing reads this predicate: ImageBuf::mip_level_count returns
+// the library's own answer, so a 3.3 development build from before ee1c64138
+// still answers 0. tests/corpus_guard_test.rs states the same lower threshold,
+// unbounded above.
 inline bool
 library_fills_miplevels_without_a_cache()
 {
-    return library_version() >= OIIO_MAKE_VERSION(3, 2, 2);
+    return released_on_3_2_from(2);
+}
+
+// The colour engine's apply loop wrote `0.5 + 10 * a[c]` into every channel
+// past the fourth instead of copying it, so a colour operation on a multi-AOV
+// image scribbled over every channel after the first four.
+//
+// Reported as
+// https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5638 and
+// fixed by PR #5640. SHIPPED in v3.2.3.0 as 7d7693281 (main a239b899c); NOT in
+// v3.1.20.0. Measured on v3.2.3.0: every colour operation the crate binds
+// copies channels [4, chend) from the source unaltered, converted to the
+// destination's format exactly as the crate's own repair would. The repair is
+// then a second pass that rewrites the same values, so it is skipped.
+//
+// Read inside repair_leftover_channels rather than at its six call sites,
+// which is an exception to the rule above: every caller is a colour
+// operation going through the same apply loop, and the repair exists for
+// nothing else.
+inline bool
+library_copies_channels_past_the_fourth()
+{
+    return released_on_3_2_from(3);
+}
+
+// demosaic folded the pixel coordinate into a channel-map cell with arithmetic
+// that went negative for a data window left of or above the origin, and the
+// cell picks the decode routine, so a negative index was an indirect call
+// through whatever sat before the table.
+//
+// Fixed by PR #5680. SHIPPED in v3.2.3.0 (and in v3.1.20.0 by the tag's
+// source, which was not measured; the 3.1 line keeps the guard until it is).
+// Measured on v3.2.3.0: a mosaic whose data window starts at negative
+// coordinates decodes to three channels over exactly that window, with the
+// pixels of the same mosaic placed at any origin congruent to it modulo the
+// pattern size.
+inline bool
+library_demosaics_negative_origins()
+{
+    return released_on_3_2_from(3);
 }
 
 }  // namespace oiio::detail

@@ -720,18 +720,24 @@ fn the_channel_count_guards_see_a_mixed_format_source() {
 
     let origin = origin_of(&data_window(&src));
 
-    // Wider than the source: refused by resize.
+    // Wider than the source: refused by resize where the library would read
+    // past the source, and resized on a library that clamps (PR #5664).
     let wide = ImageSpec::new(64, 64, channels + 1, PixelFormat::F32)
         .unwrap()
         .with_origin(origin);
     let mut dst = ImageBuf::new(&wide).unwrap();
-    let error = algo::resize(&mut dst, &src, None, None, None)
-        .expect_err("a wider destination must be refused on a real source too");
-    let text = error.to_string();
-    assert!(
-        text.contains(&(channels + 1).to_string()) && text.contains(&channels.to_string()),
-        "the error should name both counts: {text}"
-    );
+    let result = algo::resize(&mut dst, &src, None, None, None);
+    if common::released_on_3_2_from(3) {
+        result.unwrap();
+    } else {
+        let text = result
+            .expect_err("a wider destination must be refused on a real source too")
+            .to_string();
+        assert!(
+            text.contains(&(channels + 1).to_string()) && text.contains(&channels.to_string()),
+            "the error should name both counts: {text}"
+        );
+    }
 
     // Narrower than the source: refused by warp.
     let narrow = ImageSpec::new(

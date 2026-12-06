@@ -1,4 +1,6 @@
-//! A binomial kernel is refused unless its extents are odd whole numbers.
+//! A binomial kernel is refused unless its extents are odd whole numbers, on
+//! a library older than 3.2.3.0. From 3.2.3.0 upstream sizes the taps from
+//! the rounded extent (PR #5653) and the refusal stands down.
 //!
 //! OpenImageIO's binomial branch sizes its tap arrays from the extent it is
 //! given and then indexes them over the next odd size
@@ -9,6 +11,8 @@
 //!
 //! A NaN kernel poisons every pixel of whatever it convolves and OpenImageIO
 //! reports no error, so this is refused rather than passed on.
+
+mod common;
 
 use oiio::{algo, ImageBuf, ImageSpec, PixelFormat, Roi};
 
@@ -61,12 +65,48 @@ fn the_3x3_binomial_is_the_values_it_should_be() {
     }
 }
 
-#[test]
-fn an_even_binomial_extent_is_refused() {
-    for extent in [2.0_f32, 4.0, 6.0, 8.0] {
-        let error = algo::make_kernel("binomial", extent, extent, true)
-            .expect_err("an even binomial extent must be refused");
-        let text = error.to_string();
+/// The exact normalised binomial of `width` by `height` taps, row-major.
+fn binomial(width: usize, height: usize) -> Vec<f32> {
+    fn row(n: usize) -> Vec<f64> {
+        let mut taps = vec![1.0_f64];
+        for _ in 1..n {
+            let mut next = vec![1.0_f64; taps.len() + 1];
+            for i in 1..taps.len() {
+                next[i] = taps[i - 1] + taps[i];
+            }
+            taps = next;
+        }
+        let sum: f64 = taps.iter().sum();
+        taps.iter().map(|tap| tap / sum).collect()
+    }
+    let (xs, ys) = (row(width), row(height));
+    ys.iter()
+        .flat_map(|y| xs.iter().map(move |x| (x * y) as f32))
+        .collect()
+}
+
+/// On a library with upstream PR #5653 (3.2.3.0 on), an extent that is not an
+/// odd whole number rounds up to the next one and the kernel is exact: what
+/// every other filter name already does. Below it, the call is refused.
+fn assert_rounds_up_or_is_refused(width: f32, height: f32, rounded: [usize; 2]) {
+    let result = algo::make_kernel("binomial", width, height, true);
+    if common::released_on_3_2_from(3) {
+        let kernel = result.unwrap_or_else(|error| panic!("{width}x{height}: {error}"));
+        let dims = kernel.spec().unwrap().dimensions();
+        assert_eq!(
+            [dims[0] as usize, dims[1] as usize],
+            rounded,
+            "{width}x{height}"
+        );
+        let values = kernel_values(&kernel).unwrap();
+        let expected = binomial(rounded[0], rounded[1]);
+        for (got, want) in values.iter().zip(&expected) {
+            assert!((got - want).abs() < 1e-6, "{width}x{height}: {values:?}");
+        }
+    } else {
+        let text = result
+            .expect_err(&format!("binomial {width}x{height} must be refused"))
+            .to_string();
         assert!(
             text.contains("odd whole"),
             "the error should say what is wanted: {text}"
@@ -79,23 +119,27 @@ fn an_even_binomial_extent_is_refused() {
 }
 
 #[test]
-fn a_fractional_binomial_extent_is_refused() {
-    // The fractional case is the worse one: the fill itself writes past the
-    // allocation rather than only reading past it.
-    for extent in [2.5_f32, 4.5, 0.5] {
-        assert!(
-            algo::make_kernel("binomial", extent, extent, true).is_err(),
-            "binomial {extent} must be refused"
-        );
+fn an_even_binomial_extent_is_refused() {
+    for extent in [2_usize, 4, 6, 8] {
+        assert_rounds_up_or_is_refused(extent as f32, extent as f32, [extent + 1, extent + 1]);
     }
+}
+
+#[test]
+fn a_fractional_binomial_extent_is_refused() {
+    // The fractional case is the worse one on an unfixed library: the fill
+    // itself writes past the allocation rather than only reading past it.
+    assert_rounds_up_or_is_refused(2.5, 2.5, [3, 3]);
+    assert_rounds_up_or_is_refused(4.5, 4.5, [5, 5]);
+    assert_rounds_up_or_is_refused(0.5, 0.5, [1, 1]);
 }
 
 #[test]
 fn one_odd_and_one_even_extent_is_still_refused() {
     // Both extents get their own tap array, so either one being wrong is
     // enough.
-    assert!(algo::make_kernel("binomial", 3.0, 4.0, true).is_err());
-    assert!(algo::make_kernel("binomial", 4.0, 3.0, true).is_err());
+    assert_rounds_up_or_is_refused(3.0, 4.0, [3, 5]);
+    assert_rounds_up_or_is_refused(4.0, 3.0, [5, 3]);
 }
 
 #[test]
@@ -126,12 +170,25 @@ fn unsharp_mask_refuses_an_even_binomial_width_too() {
         .unwrap();
 
     let mut dst = ImageBuf::empty().unwrap();
-    let error = algo::unsharp_mask(&mut dst, &src, "binomial", 4.0, 1.0, 0.0, None)
-        .expect_err("an even binomial width must be refused here as well");
-    assert!(
-        error.to_string().contains("odd whole width"),
-        "unexpected message: {error}"
-    );
+    let result = algo::unsharp_mask(&mut dst, &src, "binomial", 4.0, 1.0, 0.0, None);
+    if common::released_on_3_2_from(3) {
+        // The width rounds up to five, so the result is the width-five call's.
+        result.unwrap();
+        let mut five = ImageBuf::empty().unwrap();
+        algo::unsharp_mask(&mut five, &src, "binomial", 5.0, 1.0, 0.0, None).unwrap();
+        let out_roi = Roi::new(0..16, 0..16, 0..1, 0..3).unwrap();
+        let mut even = vec![0.0_f32; out_roi.element_count().unwrap()];
+        let mut odd = even.clone();
+        dst.get_pixels_into(out_roi, &mut even).unwrap();
+        five.get_pixels_into(out_roi, &mut odd).unwrap();
+        assert_eq!(even, odd);
+    } else {
+        let error = result.expect_err("an even binomial width must be refused here as well");
+        assert!(
+            error.to_string().contains("odd whole width"),
+            "unexpected message: {error}"
+        );
+    }
 
     // And an odd one still works, so the guard has not simply disabled it.
     let mut dst = ImageBuf::empty().unwrap();

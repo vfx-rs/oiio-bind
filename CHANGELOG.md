@@ -2,6 +2,26 @@
 
 This fork's changes, newest first.
 
+## Unreleased
+
+Support for OpenImageIO 3.2.3.0. `oiio::ImageInputIoError` is now deprecated;
+it has always been an alias of `oiio::Error`, so code that names it should
+name `Error` instead.
+
+### Guards that 3.2.3.0 makes unnecessary stand down there
+
+The fixes for #5638, #5648 and #5661, and PR #5680's fix for `demosaic` on a
+data window that starts at negative coordinates, first ship in 3.2.3.0, and
+their guards now stand down on that release, so those calls answer as the
+library does. Each was measured against a 3.2.3.0 build before it was retired.
+Older libraries, and 3.3 development builds that may predate the fixes, keep
+every guard. The tests assert the refusal on a library that needs it and the
+library's own answer on one that does not.
+
+`fit` no longer refuses a pre-allocated destination with another channel
+count. It replaces its destination with one shaped like the source on every
+supported library, so the refusal guarded nothing.
+
 ## 0.3.2 — 2026-11-06
 
 `oiio` moves to 0.3.2 and `oiio-sys` to 0.4.1. Both are patches: no signature

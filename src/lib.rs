@@ -157,6 +157,7 @@ pub use texture::{
 };
 
 /// Backwards-compatible name for errors returned by `ImageInput`.
+#[deprecated(note = "use `oiio::Error`, which this has always been")]
 pub type ImageInputIoError = Error;
 
 pub(crate) fn path_to_utf8(path: &std::path::Path) -> Result<&str> {

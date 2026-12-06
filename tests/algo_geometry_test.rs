@@ -265,15 +265,23 @@ fn demosaic_decodes_a_flat_mosaic_and_names_its_limits() {
         .with_origin([-4, 0, 0]);
     let shifted = ImageBuf::new(&offset).unwrap();
     let mut result = ImageBuf::empty().unwrap();
-    assert!(algo::demosaic(
+    // A negative origin indexed the decoder table out of bounds until
+    // upstream PR #5680, which 3.2.3.0 carries; there it decodes in place.
+    let negative = algo::demosaic(
         &mut result,
         &shifted,
         MosaicPattern::Bayer,
         "linear",
         "RGGB",
-        None
-    )
-    .is_err());
+        None,
+    );
+    if common::released_on_3_2_from(3) {
+        negative.unwrap();
+        assert_eq!(result.channel_count(), 3);
+        assert_eq!(result.spec().unwrap().data_window().unwrap().x().start, -4);
+    } else {
+        assert!(negative.is_err());
+    }
     let mut result = ImageBuf::empty().unwrap();
     assert!(algo::demosaic(
         &mut result,

@@ -97,6 +97,18 @@ pub fn escapes_udim_metacharacters() -> bool {
     inventory.tiles.iter().flatten().count() == 2
 }
 
+/// Whether the loaded OpenImageIO is a 3.2 release at or after 3.2.`patch`.
+///
+/// The same question `released_on_3_2_from` in `oiio-sys/src/ffi_version.h`
+/// asks before a guard stands down, so a test can assert the refusal on a
+/// library that still needs it and the library's own answer on one that does
+/// not. Bounded above for the same reason: a 3.3 development build reports
+/// 30300 and may predate the fixes, so the shims keep every guard there.
+pub fn released_on_3_2_from(patch: i32) -> bool {
+    let version = oiio_sys::imageio::openimageio_version();
+    version >= 30_200 + patch && version < 30_300
+}
+
 /// Pull the region `x` by `y` and channels `channels` out of a whole-image
 /// buffer, so a partial read can be compared against it.
 pub fn crop<T: Copy>(

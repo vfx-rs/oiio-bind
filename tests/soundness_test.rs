@@ -259,7 +259,8 @@ fn channel_sum_needs_one_weight_per_source_channel() {
 
 /// `warp_` sizes its per-pixel scratch buffer from the destination and fills it
 /// from the source, so a narrower destination is written past the end of a
-/// stack allocation. `rotate` and an exact `fit` reach the same kernel.
+/// stack allocation. `rotate` reaches the same kernel; `fit` replaces its
+/// destination first, so it is not overrun.
 #[test]
 fn warping_into_a_narrower_destination_is_refused() {
     let source = flat(8, 8, 4);
@@ -278,20 +279,21 @@ fn warping_into_a_narrower_destination_is_refused() {
         "rotate"
     );
 
+    // fit replaces its destination with one shaped like the source before
+    // any kernel runs, so a narrower one is not overrun; it comes back with
+    // the source's channels.
     let mut narrow = flat(8, 8, 2);
-    assert!(
-        algo::fit(
-            &mut narrow,
-            &source,
-            None,
-            None,
-            FitMode::default(),
-            true,
-            None
-        )
-        .is_err(),
-        "fit"
-    );
+    algo::fit(
+        &mut narrow,
+        &source,
+        None,
+        None,
+        FitMode::default(),
+        true,
+        None,
+    )
+    .unwrap();
+    assert_eq!(narrow.spec().unwrap().channel_count(), 4, "fit");
 
     // An equally wide or wider destination is fine.
     let mut same = flat(8, 8, 4);
@@ -972,9 +974,14 @@ fn copy_refuses_a_destination_it_cannot_cover() {
     let mut dst = ImageBuf::new(&far).unwrap();
     assert!(algo::copy(&mut dst, &source, None, None).is_err());
 
-    // A channel mismatch alone is enough, windows overlapping or not.
+    // A channel mismatch alone is enough, windows overlapping or not, on a
+    // library that reads past the source. From 3.2.3.0 copy clamps to the
+    // channels both hold (PR #5664) and the copy is allowed.
     let mut dst = ImageBuf::new(&ImageSpec::new(4, 4, 5, PixelFormat::F32).unwrap()).unwrap();
-    assert!(algo::copy(&mut dst, &source, None, None).is_err());
+    assert_eq!(
+        algo::copy(&mut dst, &source, None, None).is_ok(),
+        common::released_on_3_2_from(3)
+    );
 
     // Matching shapes still copy into an allocated destination, and an empty
     // destination still takes any source.

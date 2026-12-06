@@ -167,7 +167,8 @@ fn check_result(operation: &str, outcome: oiio::Result<()>, image: &ImageBuf, wh
     for (index, value) in values.iter().enumerate() {
         assert!(
             value.is_finite() && value.abs() < IMPLAUSIBLE,
-            "{operation} reported success over the whole image but left              {value} at element {index}, which it never wrote"
+            "{operation} reported success over the whole image but left \
+             {value} at element {index}, which it never wrote"
         );
     }
 }

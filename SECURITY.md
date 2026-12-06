@@ -21,7 +21,7 @@ one decides where the fix belongs.
 
 | version | supported |
 |---|---|
-| `oiio` 0.3.x, `oiio-sys` 0.3.x | yes |
+| `oiio` 0.3.x, `oiio-sys` 0.4.x | yes |
 | earlier | no; upgrade |
 
 Each release is cut from `main`, and there are no maintenance branches. A fix
@@ -63,14 +63,14 @@ is reachable from this crate, it is guarded here and reported upstream:
 
 | upstream | what | state |
 |---|---|---|
-| [#5400](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5400) | `read_image` with an `image_span` transposed x and y on tiled files || 3.2.1.1 and 3.1.18.1 |
-| [#5638](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5638) | the colour engine wrote `0.5 + 10 * src` into channels past the fourth || 3.2.3.0 |
-| [#5645](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5645) | `ImageBufAlgo::max` reads past the narrower input || 3.2.3.0 and 3.1.20.0 |
-| [#5648](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5648) | `make_kernel("binomial", ...)` indexes its tap arrays past their allocation for even or fractional extents || 3.2.3.0 |
-| [#5649](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5649) | a deep `paste` wraps into the next scanline instead of clipping, and drops `chbegin` || 3.2.3.0 |
-| [#5660](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5660) | a UDIM pattern holding a regex metacharacter threw out of the `ImageCache`, matched nothing, or matched the wrong file || 3.2.3.0 |
-| [#5662](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5662) | `get_image_info` returned true after copying an uninitialised buffer, for a UDIM set with no readable tile || 3.2.3.0 |
-| [#5661](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5661) | operations take their channel range from the destination and index the source with it unchecked || 3.2.3.0 |
+| [#5400](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5400) | `read_image` with an `image_span` transposed x and y on tiled files | 3.2.1.1 and 3.1.18.1 |
+| [#5638](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5638) | the colour engine wrote `0.5 + 10 * src` into channels past the fourth | 3.2.3.0 |
+| [#5645](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5645) | `ImageBufAlgo::max` reads past the narrower input | 3.2.3.0 and 3.1.20.0 |
+| [#5648](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5648) | `make_kernel("binomial", ...)` indexes its tap arrays past their allocation for even or fractional extents | 3.2.3.0 |
+| [#5649](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5649) | a deep `paste` wraps into the next scanline instead of clipping, and drops `chbegin` | 3.2.3.0 |
+| [#5660](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5660) | a UDIM pattern holding a regex metacharacter threw out of the `ImageCache`, matched nothing, or matched the wrong file | 3.2.3.0 |
+| [#5662](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5662) | `get_image_info` returned true after copying an uninitialised buffer, for a UDIM set with no readable tile | 3.2.3.0 |
+| [#5661](https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/5661) | operations take their channel range from the destination and index the source with it unchecked | 3.2.3.0 |
 
 The state column names the first release carrying the fix, because that is
 what changes an installed library. All eight are now released: #5400's in
@@ -86,13 +86,18 @@ always the way to do that. `OIIO_MAKE_VERSION` carries no tweak field, so a fix
 that first ships in a tweak release cannot be written as one at all; and `main`
 was relabelled 3.3.0.0 before any of these fixes merged, so a development build
 reports a higher version than the release that carries them while lacking them.
-Where either applies the guard retires by probing the library's behaviour
+Where either applies the guard can retire by probing the library's behaviour
 instead: `common::escapes_udim_metacharacters` in the test suite is the worked
 example, and the shims' own `malformed_udim_pattern` is the same idea in C++.
+The fix gates in `oiio-sys/src/ffi_version.h`, built on `released_on_3_2_from`,
+meet the relabelling another way: they are bounded above, so a guard behind one
+stands down only on a 3.2 release at or after the one carrying its fix, and a
+3.3 development build keeps it.
 
-The crate is tested against 3.2.3.0 and passes. The guards it no longer needs
-refuse calls that library would now handle correctly, which is strictness
-rather than a wrong answer; retiring them is a separate change.
+On 3.2.3.0 the guards for #5638, #5648 and #5661, and the `demosaic`
+negative-origin guard (fixed by PR #5680), stand down, so those calls answer as
+the library does; older libraries keep them. The guards for #5645
+and #5649 stay on every library.
 
 A defect that is only reachable by calling OpenImageIO directly, not through
 this crate, is an upstream matter rather than a vulnerability here.

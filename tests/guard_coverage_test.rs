@@ -151,21 +151,34 @@ fn a_flat_destination_is_refused_for_a_deep_composite() {
     );
 }
 
-/// `refuse_wide_destination`, for `resize` and `fit`. `resize_` takes the
-/// channel count from the destination spec and runs it over the source
-/// iterator, which reads past the source pixel when the destination is wider.
+/// `refuse_wide_destination`, for `resize`. `resize_` took the channel count
+/// from the destination spec and ran it over the source iterator, which read
+/// past the source pixel when the destination was wider. Upstream PR #5664
+/// clamps it to the channels both hold, from 3.2.3.0, and the guard stands
+/// down there: the source's channels are resized and the destination's extra
+/// channel is left as it was.
 #[test]
 fn a_destination_wider_than_the_source_is_refused_by_resize() {
     let src = flat(8, 8, 3);
     let mut dst = flat(4, 4, 4);
+    oiio::algo::fill(&mut dst, &[0.0, 0.0, 0.0, 7.0], None).unwrap();
 
-    let error = algo::resize(&mut dst, &src, None, None, None)
-        .expect_err("a 4 channel destination from a 3 channel source must be refused");
-    let text = error.to_string();
-    assert!(
-        text.contains('4') && text.contains('3'),
-        "the error should name both counts: {text}"
-    );
+    let result = algo::resize(&mut dst, &src, None, None, None);
+    if common::released_on_3_2_from(3) {
+        result.unwrap();
+        let roi = Roi::new(0..4, 0..4, 0..1, 3..4).unwrap();
+        let mut extra = [0.0_f32; 16];
+        dst.get_pixels_into(roi, &mut extra).unwrap();
+        assert!(extra.iter().all(|&v| v == 7.0), "{extra:?}");
+    } else {
+        let text = result
+            .expect_err("a 4 channel destination from a 3 channel source must be refused")
+            .to_string();
+        assert!(
+            text.contains('4') && text.contains('3'),
+            "the error should name both counts: {text}"
+        );
+    }
 }
 
 /// `refuse_narrow_destination`, for `warp` and `rotate`. `warp_` sizes its

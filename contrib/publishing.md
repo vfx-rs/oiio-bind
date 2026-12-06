@@ -2,13 +2,14 @@
 
 **Done: both crates were published at 0.1.0 on 2026-08-15**, then `oiio`
 0.1.1, both at 0.2.0, `oiio` 0.2.1, both at 0.2.2, `oiio` 0.2.3 with
-`oiio-sys` 0.3.0, and `oiio` 0.3.0. The checklists further down are kept for
+`oiio-sys` 0.3.0, `oiio` 0.3.0, `oiio` 0.3.1 with `oiio-sys` 0.4.0, and
+`oiio` 0.3.2 with `oiio-sys` 0.4.1. The checklists further down are kept for
 their reasoning; the current release is immediately below.
 
 Remember that publishing is irreversible: a published version can be yanked,
 but never replaced or deleted.
 
-## Ready to publish: `oiio` 0.3.2 and `oiio-sys` 0.4.1
+## Published: `oiio` 0.3.2 and `oiio-sys` 0.4.1
 
 Prepared 2026-11-06. **Both are patches.** No signature moved and nothing was
 removed; the content is ten operations that returned a wrong answer now

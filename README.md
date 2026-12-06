@@ -373,7 +373,7 @@ reads OpenEXR's `Damaged` directory, 68 files from a fuzzing corpus of reader
 crash cases, and requires each to produce an error or an image. The `oiio-sys`
 crate is a thin, mostly `unsafe` layer and is not intended for direct use.
 
-Three memory-safety bugs have been found and fixed in this fork so far; see
+The memory-safety bugs found and fixed in this fork are listed in
 [CHANGELOG.md](CHANGELOG.md).
 
 
@@ -400,10 +400,11 @@ cargo test --workspace --release --locked
 ```
 
 GitHub Actions runs the optimized suite on Linux, macOS and Windows. Linux
-and macOS each build against both release lines, OpenImageIO 3.1.14 and
-3.2.1; Windows builds against 3.1.14 only, so 3.2 on Windows rests on local
-runs rather than on CI. The Windows job deliberately uses the vcpkg discovery
-path; the Unix jobs use `pkg-config`. The debug suite runs on Linux, since
+builds against OpenImageIO 3.1.14, 3.2.1 and 3.2.3, macOS against 3.1.14 and
+3.2.1, and Windows against 3.1.14 through vcpkg and 3.2.1 through conda. The
+vcpkg job deliberately uses the vcpkg discovery path, the conda job on Windows
+uses the `OIIO_INCLUDE_DIR` and `OIIO_LIBRARY_DIR` overrides, and the Linux and
+macOS jobs use `pkg-config`. The debug suite runs on Linux, since
 debug assertions and overflow checks only exist in that profile.
 
 ### Testing against real images

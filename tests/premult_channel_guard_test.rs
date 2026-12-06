@@ -58,6 +58,28 @@ fn premult_into_a_wider_destination_is_refused_like_copy() {
         "the fixture must have no alpha channel, or premult takes its other branch"
     );
 
+    if common::released_on_3_2_from(3) {
+        // copy clamps to the channels both hold from 3.2.3.0 (PR #5664), so
+        // neither copy nor the copy inside premult is refused, and the
+        // channels the source lacks keep the sentinel.
+        for name in ["copy", "premult", "unpremult"] {
+            let mut dst = sentinel_5ch();
+            match name {
+                "copy" => algo::copy(&mut dst, &src, None, None),
+                "premult" => algo::premult(&mut dst, &src, None),
+                _ => algo::unpremult(&mut dst, &src, None),
+            }
+            .unwrap();
+            let pixel = pixel_5ch(&dst, W as i32 - 1, H as i32 - 1);
+            assert_eq!(pixel[0], (W * H - 1) as f32, "{name}");
+            assert!(
+                pixel[1..].iter().all(|&v| v == SENTINEL),
+                "{name}: {pixel:?}"
+            );
+        }
+        return;
+    }
+
     // The guard a direct copy applies, for comparison.
     let mut copied = sentinel_5ch();
     let copy_err = algo::copy(&mut copied, &src, None, None)

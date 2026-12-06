@@ -71,6 +71,8 @@ bool
 repair_leftover_channels(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
                          int nthreads)
 {
+    if (detail::library_copies_channels_past_the_fourth())
+        return true;
     // The region arrives already clamped to the source by color_region, and
     // beginning at channel zero, so the scribble genuinely starts at 4.
     ROI bounded = roi.defined() ? roi : src.roi();
@@ -220,8 +222,8 @@ refuse_mixed_deep(ImageBuf& dst, const ImageBuf& src, const char* operation)
 
 // warp_ sizes its per-pixel scratch buffer from the destination and then has
 // filtered_sample fill it from the source, so a destination with fewer
-// channels is written past the end of a stack allocation. rotate and an exact
-// fit both reach the same kernel. The wider direction is refused as well, on
+// channels is written past the end of a stack allocation. rotate reaches the
+// same kernel. The wider direction is refused as well, on
 // the narrower ground that this family was never traced channel by channel
 // the way mad and copy were: what these operations leave in the channels only
 // the destination has is not established here, and a destination that matches
@@ -356,9 +358,8 @@ refuse_flat_destination(ImageBuf& dst, const char* operation)
 
 // resize_ is the mirror image: it sizes the same per-pixel buffer from the
 // destination and then reads the SOURCE pixel to that length, so a WIDER
-// destination reads past the source. warp overruns for a narrower one, resize
-// for a wider one, and fit reaches warp_ when exact and resize_ otherwise —
-// so fit needs both, which comes to requiring the counts to match.
+// destination reads past the source. warp overruns for a narrower one and
+// resize for a wider one.
 bool
 refuse_wide_destination(ImageBuf& dst, const ImageBuf& src,
                         const char* operation)
@@ -370,6 +371,18 @@ refuse_wide_destination(ImageBuf& dst, const ImageBuf& src,
                  "destination is wider",
                  operation, dst.nchannels(), src.nchannels());
     return true;
+}
+
+// refuse_wide_destination for the call sites PR #5664 fixed, which stop
+// refusing on a library that carries it. Each caller was measured on v3.2.3.0
+// before it was switched to this; a new call site has to be measured too
+// before it may use it. See ffi_version.h.
+bool
+refuse_wide_destination_before_5664(ImageBuf& dst, const ImageBuf& src,
+                                    const char* operation)
+{
+    return !detail::library_clamps_mutual_channel_range()
+           && refuse_wide_destination(dst, src, operation);
 }
 
 // The companion to the guard above, for the operations that pass the CALLER'S
@@ -992,7 +1005,7 @@ imagebufalgo_resize(ImageBuf& dst, const ImageBuf& src,
 {
     if (refuse_empty_region(dst, src, roi, "resize"))
         return false;
-    if (refuse_wide_destination(dst, src, "resize"))
+    if (refuse_wide_destination_before_5664(dst, src, "resize"))
         return false;
     OIIO::ParamValueList options;
     if (filtername.size() != 0)
@@ -1010,12 +1023,11 @@ imagebufalgo_fit(ImageBuf& dst, const ImageBuf& src, const rust::Str filtername,
 {
     if (refuse_empty_region(dst, src, roi, "fit"))
         return false;
-    // An exact fit reaches warp_ and an inexact one reaches resize_; the two
-    // overrun in opposite directions, so a pre-allocated destination has to
-    // match the source's channel count either way.
-    if (refuse_narrow_destination(dst, src, "fit")
-        || refuse_wide_destination(dst, src, "fit"))
-        return false;
+    // No channel-count refusal: fit resets the destination to the source's
+    // specification before warp_impl or resize runs, or copies the source
+    // into it (imagebufalgo_xform.cpp:1017, :1034 and :1041 at v3.2.3.0, the
+    // same at every supported tag), so a pre-allocated destination of any
+    // width is replaced rather than overrun.
     OIIO::ParamValueList options;
     if (filtername.size() != 0)
         options["filtername"] = std::string(filtername.data(),
@@ -1299,7 +1311,8 @@ imagebufalgo_demosaic(ImageBuf& dst, const ImageBuf& src, rust::Str pattern,
     // and the cell picks the decode routine — a negative index there is an
     // indirect call through whatever sits before the table. Mosaics from
     // cameras start at the origin; require that.
-    if (src.spec().x < 0 || src.spec().y < 0) {
+    if ((src.spec().x < 0 || src.spec().y < 0)
+        && !detail::library_demosaics_negative_origins()) {
         error = rust::String::lossy(
             "demosaic: the source's data window must not start at negative "
             "coordinates");
@@ -2416,7 +2429,7 @@ imagebufalgo_st_warp(ImageBuf& dst, const ImageBuf& src, const ImageBuf& stbuf,
     // warp clamps its region to the source before IBAprep; st_warp does not,
     // and deliberately restores the channel range IBAprep chose, so the
     // destination's width is what the sampler accumulates over.
-    if (refuse_wide_destination(dst, src, "st_warp"))
+    if (refuse_wide_destination_before_5664(dst, src, "st_warp"))
         return false;
     return OIIO::ImageBufAlgo::st_warp(dst, src, stbuf,
                                        to_string_view(filtername), filterwidth,
@@ -2448,7 +2461,7 @@ imagebufalgo_mad_iii(ImageBuf& dst, const ImageBuf& a, const ImageBuf& b,
         // a*b+c reads every image operand to the union channel count, so c has
         // to line up too, not only a and b.
         || refuse_channel_mismatch(dst, a, c, "mad")
-        || refuse_wide_destination(dst, a, "mad"))
+        || refuse_wide_destination_before_5664(dst, a, "mad"))
         return false;
     return OIIO::ImageBufAlgo::mad(dst, a, b, c, roi, nthreads);
 }
@@ -2460,7 +2473,7 @@ imagebufalgo_mad_iic(ImageBuf& dst, const ImageBuf& a, const ImageBuf& b,
     if (refuse_distant_pair(dst, a, b, "mad")
         || refuse_deep_mismatch(dst, a, b, "mad")
         || refuse_channel_mismatch(dst, a, b, "mad")
-        || refuse_wide_destination(dst, a, "mad"))
+        || refuse_wide_destination_before_5664(dst, a, "mad"))
         return false;
     return OIIO::ImageBufAlgo::mad(dst, a, b, to_cspan(c), roi, nthreads);
 }
@@ -2474,7 +2487,7 @@ imagebufalgo_mad_ici(ImageBuf& dst, const ImageBuf& a,
         || refuse_deep_mismatch(dst, a, c, "mad")
         // b is a constant; a and c are both images and must line up.
         || refuse_channel_mismatch(dst, a, c, "mad")
-        || refuse_wide_destination(dst, a, "mad"))
+        || refuse_wide_destination_before_5664(dst, a, "mad"))
         return false;
     return OIIO::ImageBufAlgo::mad(dst, a, to_cspan(b), c, roi, nthreads);
 }
@@ -2486,7 +2499,7 @@ imagebufalgo_mad_icc(ImageBuf& dst, const ImageBuf& a,
 {
     // One image operand, so there is nothing to line up against it, but the
     // destination's width still drives the kernel.
-    if (refuse_wide_destination(dst, a, "mad"))
+    if (refuse_wide_destination_before_5664(dst, a, "mad"))
         return false;
     return OIIO::ImageBufAlgo::mad(dst, a, to_cspan(b), to_cspan(c), roi,
                                    nthreads);
@@ -2501,7 +2514,7 @@ imagebufalgo_invert(ImageBuf& dst, const ImageBuf& a, const ROI& roi,
     // refuse_wide_region above for why these four need the destination guard
     // and the mirrors and rotations need the region one.
     if (refuse_empty_region(dst, a, roi, "invert")
-        || refuse_wide_destination(dst, a, "invert"))
+        || refuse_wide_destination_before_5664(dst, a, "invert"))
         return false;
     return OIIO::ImageBufAlgo::invert(dst, a, roi, nthreads);
 }
@@ -2525,7 +2538,7 @@ imagebufalgo_clamp(ImageBuf& dst, const ImageBuf& src,
     // refuse_wide_region above for why these four need the destination guard
     // and the mirrors and rotations need the region one.
     if (refuse_empty_region(dst, src, roi, "clamp")
-        || refuse_wide_destination(dst, src, "clamp"))
+        || refuse_wide_destination_before_5664(dst, src, "clamp"))
         return false;
     return OIIO::ImageBufAlgo::clamp(dst, src, to_cspan(min), to_cspan(max),
                                      clampalpha01, roi, nthreads);
@@ -2620,7 +2633,7 @@ imagebufalgo_contrast_remap(ImageBuf& dst, const ImageBuf& src,
     // refuse_wide_region above for why these four need the destination guard
     // and the mirrors and rotations need the region one.
     if (refuse_empty_region(dst, src, roi, "contrast_remap")
-        || refuse_wide_destination(dst, src, "contrast_remap"))
+        || refuse_wide_destination_before_5664(dst, src, "contrast_remap"))
         return false;
     return OIIO::ImageBufAlgo::contrast_remap(dst, src, to_cspan(black),
                                               to_cspan(white), to_cspan(min),

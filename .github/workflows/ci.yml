@@ -135,18 +135,18 @@ jobs:
       # branch as cherry-picks and ancestry of a `main` commit proves
       # nothing. Every other job runs a library where all of those guards
       # are still needed, so until this row existed no guard had ever been
-      # observed against a library that no longer needs one. The version
-      # predicates in oiio-sys/src/ffi_version.h are a separate matter: four
-      # of the five are still set to a sentinel and three have no readers at
-      # all, so none of them changes what this row does either. Linux only:
+      # observed against a library that no longer needs one. It is also the
+      # only row where the fix predicates in oiio-sys/src/ffi_version.h (the
+      # ones built on released_on_3_2_from) are true, so it is the only row
+      # that runs those guarded calls unguarded. Linux only:
       # the question this answers is which library version behaves
       # differently, not which platform, and the macOS pool is already the
       # flakiest part of this matrix.
       #
-      # The suite passes on it. The guards that are now unnecessary are
-      # stricter than the library rather than wrong, so they fail nothing;
-      # the two tests that pinned the old UDIM behaviour ask the library
-      # instead of a version, in common::escapes_udim_metacharacters.
+      # The tests for a retired guard assert the refusal below 3.2.3.0 and the
+      # library's own answer from it, through common::released_on_3_2_from;
+      # the UDIM tests ask the library instead, through
+      # common::escapes_udim_metacharacters.
       # conda-forge has no 3.1.20.0, so the 3.1 line cannot be covered the
       # same way; 3.1.14.1 stands in for it, and the guards are still
       # correct there.

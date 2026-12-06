@@ -1815,8 +1815,9 @@ pub fn min(dst: &mut ImageBuf, a: &ImageBuf, b: Operand<'_>, roi: Option<Roi>) -
 /// and write past a narrower destination — its own assertion, in code the
 /// widening makes unreachable, says the range was meant to narrow. Rather than
 /// pass that on, this refuses the shapes that would run off the end. The
-/// bug is in OpenImageIO 3.1 and still in 3.2, so the restriction stands until
-/// it is fixed there.
+/// bug (upstream #5645) is fixed in OpenImageIO 3.2.3.0 and 3.1.20.0, but the
+/// restriction stays on every library, so `max` answers the same whichever
+/// one is linked.
 pub fn max(dst: &mut ImageBuf, a: &ImageBuf, b: Operand<'_>, roi: Option<Roi>) -> Result<()> {
     let roi = region_in(roi, dst)?;
     let succeeded = match b {
@@ -2636,8 +2637,9 @@ pub enum MosaicPattern {
 ///
 /// The destination must be empty — the decode shapes the result, and
 /// OpenImageIO ignores its own preparation verdict on a pre-allocated one —
-/// and the source's data window must not start at negative coordinates,
-/// which the decoders' pattern arithmetic does not survive.
+/// and, before OpenImageIO 3.2.3.0, the source's data window must not start
+/// at negative coordinates, which those decoders' pattern arithmetic does not
+/// survive. 3.2.3.0 decodes such a mosaic over its own window.
 pub fn demosaic(
     dst: &mut ImageBuf,
     src: &ImageBuf,
