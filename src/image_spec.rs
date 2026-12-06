@@ -336,11 +336,17 @@ impl ImageSpec {
     }
 
     /// Index of the alpha channel when one is designated.
+    ///
+    /// `None` also when the file designates a channel the image does not
+    /// have. OpenImageIO's GIF reader designates channel 4 of four, so a GIF
+    /// reads as having no alpha channel, and the operations that use one treat
+    /// it that way.
     pub fn alpha_channel(&self) -> Option<u32> {
         self.alpha_channel
     }
 
-    /// Index of the depth channel when one is designated.
+    /// Index of the depth channel when one is designated, and `None` when the
+    /// file designates a channel the image does not have.
     pub fn z_channel(&self) -> Option<u32> {
         self.z_channel
     }

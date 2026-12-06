@@ -203,6 +203,13 @@ impl ImageInput {
     }
 
     /// Return an owned description of a subimage and mip level.
+    ///
+    /// A mip level above 0 of an OpenEXR file that stores RIPMAP levels is
+    /// refused. OpenImageIO counts those levels but describes each one at the
+    /// size of level 0, so a read sized from that description fails or
+    /// returns pixels the level does not have. Level 0 reads normally. Every
+    /// reader here that takes a mip level asks this method first, so it
+    /// refuses the same levels.
     pub fn image_spec_at(&mut self, subimage: u32, mip_level: u32) -> Result<ImageSpec> {
         let subimage_i32 = level_index(subimage)?;
         let mip_level_i32 = level_index(mip_level)?;
@@ -225,7 +232,26 @@ impl ImageInput {
                 mip_level,
             });
         }
-        ImageSpec::from_sys(spec)
+        let spec = ImageSpec::from_sys(spec)?;
+        self.refuse_ripmap_level(subimage_i32, mip_level_i32)?;
+        Ok(spec)
+    }
+
+    /// Refuse a mip level above 0 of an OpenEXR RIPMAP file.
+    ///
+    /// OpenImageIO counts a RIPMAP file's levels but describes every one at
+    /// the size of level 0, so a read sized from that description fails, or
+    /// returns zeros for pixels the level does not have. Every reader that
+    /// takes a level goes through [`ImageInput::image_spec_at`], which asks
+    /// this first.
+    pub(crate) fn refuse_ripmap_level(&mut self, subimage: i32, mip_level: i32) -> Result<()> {
+        let refusal =
+            sys::imageio::imageinput_ripmap_refusal(self.inner_mut(), subimage, mip_level);
+        if refusal.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::operation("select mip level", refusal))
+        }
     }
 
     /// Read all channels of the base image into a contiguous scalar buffer.

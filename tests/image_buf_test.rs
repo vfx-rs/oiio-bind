@@ -3,7 +3,7 @@
 mod common;
 
 use common::{f16_ramp, f32_ramp, write_image, ScratchDir};
-use oiio::{f16, Error, ImageBuf, ImageOutput, ImageSpec, PixelFormat, Storage};
+use oiio::{f16, AttributeValue, Error, ImageBuf, ImageOutput, ImageSpec, PixelFormat, Storage};
 
 fn fixture(scratch: &ScratchDir, name: &str) -> (std::path::PathBuf, ImageSpec, Vec<f32>) {
     let path = scratch.file(name);
@@ -142,6 +142,107 @@ fn reads_a_subimage_and_mip_level() {
     assert_eq!(pixels, expected);
 }
 
+/// A subimage or mip level past the last one is `Error::InvalidImageLevel`
+/// from every buffer path that takes one, the variant
+/// `ImageInput::image_spec_at` returns for the same request.
+///
+/// OpenImageIO tells a buffer about a missing level only in message text, so
+/// `from_path_at` returned `OpenImage` for it, with the message repeated
+/// twice, and `read_at` and `read_channels_at` returned `Operation`. A caller
+/// probing for levels had to match three variants, two of which also mean a
+/// file that cannot be read at all.
+#[test]
+fn a_level_past_the_last_is_invalid_image_level_on_every_path() {
+    let scratch = ScratchDir::new("buflevelpast");
+    let mipped = scratch.file("mipped.exr");
+    // OpenEXR declares every level down to 1x1, so all five are written.
+    let levels: Vec<ImageSpec> = [16_u32, 8, 4, 2, 1]
+        .into_iter()
+        .map(|size| {
+            ImageSpec::new(size, size, 3, PixelFormat::F16)
+                .unwrap()
+                .with_tile_size([4, 4, 1])
+                .unwrap()
+                .with_attribute("textureformat", "Plain Texture")
+        })
+        .collect();
+    let mut output = ImageOutput::create(&mipped, &levels[0]).unwrap();
+    for (index, level) in levels.iter().enumerate() {
+        if index > 0 {
+            output.append_mip_level(level).unwrap();
+        }
+        output
+            .write_image(&f16_ramp(level.element_count().unwrap()))
+            .unwrap();
+    }
+    output.close().unwrap();
+    // TIFF is a format whose buffers cannot count their subimages.
+    let (flat, _, _) = fixture(&scratch, "flat.tif");
+
+    let cases = [
+        (&mipped, 0, 5),
+        (&mipped, 0, 50),
+        (&mipped, 1, 0),
+        (&flat, 1, 0),
+        (&flat, 0, 1),
+    ];
+    for (path, subimage, mip_level) in cases {
+        let is_level_error = |error: &Error| {
+            matches!(
+                error,
+                Error::InvalidImageLevel { subimage: s, mip_level: m }
+                    if *s == subimage && *m == mip_level
+            )
+        };
+        let name = path.file_name().unwrap().to_string_lossy();
+
+        let error = ImageBuf::from_path_at(path, subimage, mip_level).unwrap_err();
+        assert!(
+            is_level_error(&error),
+            "from_path_at({subimage}, {mip_level}) on {name}: {error:?}"
+        );
+
+        let mut image = ImageBuf::from_path(path).unwrap();
+        let error = image.read_at(subimage, mip_level, None).unwrap_err();
+        assert!(
+            is_level_error(&error),
+            "read_at({subimage}, {mip_level}) on {name}: {error:?}"
+        );
+
+        let mut image = ImageBuf::from_path(path).unwrap();
+        let error = image
+            .read_channels_at(subimage, mip_level, 0..1, None)
+            .unwrap_err();
+        assert!(
+            is_level_error(&error),
+            "read_channels_at({subimage}, {mip_level}) on {name}: {error:?}"
+        );
+    }
+
+    // The last level that exists still attaches and reads.
+    let mut image = ImageBuf::from_path_at(&mipped, 0, 4).unwrap();
+    image.read().unwrap();
+    assert_eq!(image.spec().unwrap().dimensions(), [1, 1, 1]);
+
+    // A file that cannot be opened is still OpenImage, at any level, and
+    // its message is said once.
+    let missing = scratch.file("missing.exr");
+    for (subimage, mip_level) in [(0, 0), (0, 1)] {
+        match ImageBuf::from_path_at(&missing, subimage, mip_level).unwrap_err() {
+            Error::OpenImage { message, .. } => {
+                let first_line = message.lines().next().unwrap_or_default();
+                assert!(!first_line.is_empty(), "no message");
+                assert_eq!(
+                    message.matches(first_line).count(),
+                    1,
+                    "the message is repeated: {message:?}"
+                );
+            }
+            other => panic!("a missing file should be OpenImage, got {other:?}"),
+        }
+    }
+}
+
 /// `read` reads the level the buffer is attached to, not level zero.
 ///
 /// The test above passes the indices twice, once to `from_path_at` and again
@@ -242,6 +343,55 @@ fn writes_in_a_chosen_pixel_format() {
 
     let read_back = ImageBuf::from_path(&path).unwrap();
     assert_eq!(read_back.spec().unwrap().format(), PixelFormat::F16);
+}
+
+#[test]
+fn write_as_writes_the_requested_bit_depth_over_an_inherited_one() {
+    // A buffer read from a 10-bit DPX or Cineon file carries
+    // oiio:BitsPerSample=10, and the TIFF writer honours that attribute for
+    // uint16. An explicit format must win over it, the way oiiotool -d does.
+    let scratch = ScratchDir::new("bufbitdepth");
+    let spec = ImageSpec::new(2, 2, 3, PixelFormat::F32)
+        .unwrap()
+        .with_attribute("oiio:BitsPerSample", 10);
+    let mut image = ImageBuf::new(&spec).unwrap();
+    // 32769 is not on the 10-bit grid: a 10-bit file would return 32799.
+    let value = 32769.0 / 65535.0;
+    image.set_pixel_at(0, 0, &[value, value, value]).unwrap();
+
+    let path = scratch.file("explicit_u16.tif");
+    image.write_as(&path, Some(PixelFormat::U16)).unwrap();
+    let mut back = ImageBuf::from_path(&path).unwrap();
+    back.read().unwrap();
+    let back_spec = back.spec().unwrap();
+    assert_eq!(
+        back_spec.attribute("oiio:BitsPerSample"),
+        Some(&AttributeValue::Int(16)),
+        "write_as(Some(U16)) should write 16 bits per sample"
+    );
+    let window = back_spec.data_window().unwrap();
+    let mut pixels = vec![0_u16; window.element_count().unwrap()];
+    back.get_pixels_into(window, &mut pixels).unwrap();
+    assert_eq!(pixels[..3], [32769, 32769, 32769]);
+
+    // The buffer's own metadata is left as it was.
+    assert_eq!(
+        image.spec().unwrap().attribute("oiio:BitsPerSample"),
+        Some(&AttributeValue::Int(10))
+    );
+
+    // A write that names no format keeps the inherited depth.
+    let spec = ImageSpec::new(2, 2, 3, PixelFormat::U16)
+        .unwrap()
+        .with_attribute("oiio:BitsPerSample", 10);
+    let mut image = ImageBuf::new(&spec).unwrap();
+    let path = scratch.file("inherited.tif");
+    image.write(&path).unwrap();
+    let back = ImageBuf::from_path(&path).unwrap();
+    assert_eq!(
+        back.spec().unwrap().attribute("oiio:BitsPerSample"),
+        Some(&AttributeValue::Int(10))
+    );
 }
 
 #[test]

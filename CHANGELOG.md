@@ -11,6 +11,9 @@ name `Error` instead.
 The sections after the first come from a second pass over the library for
 arguments it mishandles.
 
+Some of their entries come instead from running the crate over every image
+in three collections of test images.
+
 `oiio-sys` changes one signature (`deepdata_merge_deep_pixels` now returns
 whether the merge happened and why not), so its next release is a minor bump.
 
@@ -46,11 +49,34 @@ supported library, so the refusal guarded nothing.
 Each now returns an error, or is repaired so it returns the documented
 result, and each has a test.
 
+- Reading a damaged file through `ImageInput` returns an error. Before
+  3.1.19 and 3.2.2 (OpenImageIO PR #5519), a tile size taken from the file's
+  header sizes a scratch buffer for tiled reads, so one of OpenEXR's damaged
+  test files made a plain `read_image` throw, and the exception aborted the
+  process. Every `ImageInput` read, and a copy from one into an
+  `ImageOutput`, now catches what the library throws, and the corpus test
+  reads all 185 of OpenEXR's damaged files instead of the 68 whose names it
+  recognised.
+- `config::format_names`, `extension_names` and `library_versions` return
+  the complete lists when another thread is opening the first image at the
+  same moment. OpenImageIO registers its formats one at a time on first use
+  and answered these queries with whatever it had so far, which could be a
+  single format.
 - `fft` transforms the region it is given wherever it starts, and a region
   the caller names is no longer refused for the distance between the source's
   two windows. `ifft` transforms a region inside its source rather than the
   source's top-left corner, and refuses a region reaching outside it, which
   aborted the process on 3.2 and read past the source on 3.1.
+- `resize` and inexact `fit` are refused when some output pixel's filter
+  reaches no source pixel, which OpenImageIO writes as 0 while reporting
+  success. `disk` does this at its own default width at most scale factors:
+  enlarging 384 pixels to 576 left 5/9 of a constant image 0, while 2x and 3x
+  are whole. Any filter does it with a narrow enough `filter_width`. A width
+  a little wider than the disk's default can still miss (2 at 1.5x does);
+  more than 1.42 times the larger scale factor reaches every pixel, and the
+  refusal names the width to use. A non-separable filter (`disk`,
+  `radial-lanczos3`) is also refused when the two scale factors give it a
+  different radius, in whole source pixels, across than down.
 - `rotate_90`, `rotate_270` and the transposing `reorient` orientations refuse
   a source whose display window is not at the origin, and a destination whose
   window disagrees on the edge they read. `reorient` 5 and 7 are correct on
@@ -99,6 +125,55 @@ result, and each has a test.
   still answer, and `ImageCache::get_pixels_into` reads the region with the
   padding zeroed. A held tile keeps the pointer it was lent.
 - `make_texture` keeps a caller's `Software` tag in any letter case.
+- An image whose alpha or depth designation names a channel it does not
+  have no longer reads past each pixel. OpenImageIO's GIF reader designates
+  channel 4 as alpha on every four-channel image. `premult` and `unpremult`
+  took the next pixel's first channel as alpha and returned success; they
+  now copy, as they do for an image with no alpha, which is what
+  `ImageSpec::alpha_channel` already reported. `repremult` refuses as it does
+  with no alpha, and `over`, `zover` and `fillholes_pushpull` refuse such an
+  image, including a destination copied from one. To composite a GIF, copy it
+  into an image whose specification designates channel 3.
+- Mip levels above 0 of an OpenEXR file that stores RIPMAP levels are
+  refused by `ImageInput`, `ImageBuf` and `ImageCache`, by name and by
+  handle. OpenImageIO describes every such level at the size of level 0, so
+  a whole-level read failed, a region past the level's true edge read as
+  zeros with success, and `ImageCache::get_pixels_into_at` returned success
+  with tiles the library never filled. Level 0 still reads. A texture lookup
+  chooses its level inside OpenImageIO, so it cannot be refused;
+  `TextureSystem::texture` documents that such a file is not a usable
+  texture.
+- `ImageBuf::write_as` with a format, and `make_texture` with
+  `TextureConfig::with_format`, write the bit depth asked for. A buffer read
+  from a 10-bit DPX or Cineon file carries `oiio:BitsPerSample` = 10, which
+  OpenImageIO passes to the writer unchanged, and the TIFF writer honours it
+  for uint16: `Some(PixelFormat::U16)` wrote a 10-bit file, and a value off
+  the 10-bit grid such as 32769 came back as 32799. An explicit format now
+  sets the inherited depth aside, as `oiiotool -d` does, and the buffer's own
+  metadata is unchanged. `write` and `write_as(None)` keep the source's
+  depth, as a plain `oiiotool` copy does.
+- A subimage or mip level past the last one is `Error::InvalidImageLevel`
+  from `ImageBuf::from_path_at`, `read_at`, `read` and `read_channels_at`,
+  and from `ImageCache::image_spec_at` and the reads and queries built on it,
+  by name and by handle, as it already was from `ImageInput::image_spec_at`.
+  OpenImageIO reports a missing level only in message text, so these
+  returned `OpenImage` or `Operation`, the variants an unreadable file also
+  gets. The level is checked only after a failure, against a separate reader
+  for a buffer and against the cache's own counts for the cache. A file that
+  cannot be opened is still `OpenImage` from `from_path_at`, and its message
+  is no longer doubled.
+
+### Documentation
+
+- `ImageBuf::subimage_count` documents that 0 means OpenImageIO cannot tell
+  without walking the file, which is the answer for every TIFF, `.tx`, GIF,
+  ICO and DICOM file, and that a PSD file answers 1 whatever its layer
+  count. `ImageCache::subimage_count` gives the real count.
+- `SECURITY.md` lists three read defects fixed upstream that older libraries
+  still have, each of which returns `Ok` with the wrong pixels: truncated DDS
+  pixel data before OpenImageIO 3.2, short uncompressed OpenEXR scanline
+  chunks before OpenEXR's PR #2548, and upside-down PFM files before
+  OpenImageIO 3.2.3.0.
 
 ## 0.3.2 — 2026-11-06
 

@@ -158,6 +158,71 @@ fn safe_imagecache_rejects_buffers_channels_and_indices_before_reading() -> Resu
     Ok(())
 }
 
+/// A subimage or mip level past the last one is `Error::InvalidImageLevel`
+/// from the cache's spec query, the by-name and handle reads, and the
+/// queries built on them, as it is from `ImageInput::image_spec_at`. The
+/// cache reports it only in message text, so these returned `Operation`,
+/// the variant a file the cache cannot read also gets.
+#[test]
+fn imagecache_reports_a_level_past_the_last_as_invalid_image_level() -> Result<()> {
+    let cache = ImageCache::new()?;
+    let path = fixture_path();
+    let handle = cache.handle(&path)?;
+    let roi = Roi::new(0..1, 0..1, 0..1, 0..1)?;
+
+    for (subimage, mip_level) in [(1, 0), (0, 1), (0, 50), (7, 3)] {
+        let is_level_error = |error: &Error| {
+            matches!(
+                error,
+                Error::InvalidImageLevel { subimage: s, mip_level: m }
+                    if *s == subimage && *m == mip_level
+            )
+        };
+
+        let error = cache
+            .image_spec_at(&path, subimage, mip_level)
+            .expect_err("a missing level must fail");
+        assert!(
+            is_level_error(&error),
+            "image_spec_at({subimage}, {mip_level}): {error:?}"
+        );
+
+        let error = cache
+            .get_pixels_into_at(&path, subimage, mip_level, roi, &mut [0_u16; 1])
+            .expect_err("a missing level must fail");
+        assert!(
+            is_level_error(&error),
+            "get_pixels_into_at({subimage}, {mip_level}): {error:?}"
+        );
+
+        let error = handle
+            .get_pixels_into_at(subimage, mip_level, roi, &mut [0_u16; 1])
+            .expect_err("a missing level must fail");
+        assert!(
+            is_level_error(&error),
+            "handle get_pixels_into_at({subimage}, {mip_level}): {error:?}"
+        );
+    }
+
+    let error = cache
+        .average_color(&path, 1)
+        .expect_err("a missing subimage must fail");
+    assert!(
+        matches!(
+            error,
+            Error::InvalidImageLevel {
+                subimage: 1,
+                mip_level: 0
+            }
+        ),
+        "average_color(1): {error:?}"
+    );
+
+    // The level that exists still answers.
+    assert_eq!(cache.image_spec_at(&path, 0, 0)?.dimensions(), [16, 16, 1]);
+    Ok(())
+}
+
 #[test]
 fn sys_bounded_cache_read_defensively_rejects_short_byte_slice() -> Result<()> {
     let path = fixture_path();

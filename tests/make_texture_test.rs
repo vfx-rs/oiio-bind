@@ -8,8 +8,8 @@ mod common;
 
 use common::ScratchDir;
 use oiio::{
-    algo, make_texture, make_texture_from_buffer, Error, ImageBuf, ImageInput, ImageSpec,
-    PixelFormat, TextureConfig, TextureMode, TextureSystem, WrapMode,
+    algo, make_texture, make_texture_from_buffer, AttributeValue, Error, ImageBuf, ImageInput,
+    ImageSpec, PixelFormat, TextureConfig, TextureMode, TextureSystem, WrapMode,
 };
 use std::path::Path;
 
@@ -142,6 +142,49 @@ fn the_output_format_can_override_the_configured_one() {
     // TIFF holds every integer format asked of it.
     assert_eq!(written("byte.tx", PixelFormat::U8), PixelFormat::U8);
     assert_eq!(written("short.tx", PixelFormat::U16), PixelFormat::U16);
+}
+
+/// A chosen format sets the bit depth too. A source read from a 10-bit DPX
+/// or Cineon file carries `oiio:BitsPerSample` = 10, make_texture copies it
+/// to the texture, and the TIFF writer honours it for uint16.
+#[test]
+fn a_chosen_format_wins_over_an_inherited_bit_depth() {
+    let scratch = ScratchDir::new("maketxbitdepth");
+    let spec = ImageSpec::new(4, 4, 3, PixelFormat::F32)
+        .unwrap()
+        .with_attribute("oiio:BitsPerSample", 10);
+    let mut source = ImageBuf::new(&spec).unwrap();
+    // 32769 is not on the 10-bit grid: a 10-bit file would return 32799.
+    let value = 32769.0 / 65535.0;
+    algo::fill(&mut source, &[value, value, value], None).unwrap();
+
+    let bits_and_first_value = |name: &str, config: &TextureConfig| {
+        let output = scratch.file(name);
+        make_texture_from_buffer(TextureMode::Texture, &source, &output, config).unwrap();
+        let mut back = ImageBuf::from_path(&output).unwrap();
+        back.read().unwrap();
+        let back_spec = back.spec().unwrap();
+        let window = back_spec.data_window().unwrap();
+        let mut pixels = vec![0_u16; window.element_count().unwrap()];
+        back.get_pixels_into(window, &mut pixels).unwrap();
+        (
+            back_spec.attribute("oiio:BitsPerSample").cloned(),
+            pixels[0],
+        )
+    };
+
+    let u16_config = TextureConfig::new().with_format(PixelFormat::U16);
+    assert_eq!(
+        bits_and_first_value("u16.tx", &u16_config),
+        (Some(AttributeValue::Int(16)), 32769),
+        "with_format(U16) should write 16 bits per sample"
+    );
+    // A depth the caller names is still honoured.
+    let ten_bit = u16_config.with_attribute("oiio:BitsPerSample", 10);
+    assert_eq!(
+        bits_and_first_value("u10.tx", &ten_bit),
+        (Some(AttributeValue::Int(10)), 32799)
+    );
 }
 
 /// Without a pyramid the file is still a texture, just a one-level one.

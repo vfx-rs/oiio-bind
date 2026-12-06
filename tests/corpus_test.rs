@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use oiio::{ImageBuf, ImageCache, ImageInput, PixelFormat};
+use oiio::{AttributeValue, ImageBuf, ImageCache, ImageInput, PixelFormat};
 
 mod common;
 use common::ScratchDir;
@@ -446,16 +446,23 @@ fn rejects_damaged_exrs_without_crashing() {
         return;
     }
 
-    // These come from a fuzzing corpus and are named `..._exr`, with no
-    // extension at all, so match on the name rather than the extension.
+    // These come from fuzzing corpora and mostly have no extension at all:
+    // `..._exr`, `clusterfuzz-testcase-...`, `poc-...`, `memory_DOS_1`,
+    // `openexr_2.5.1_null_deref_error`. Take every file except the README.
+    // An earlier filter kept only `_exr` and `.exr` names, which skipped 117
+    // of the 185 fixtures, among them the one that aborted the process.
     let mut files = Vec::new();
     walk(&damaged, &mut files);
     files.retain(|path| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with("_exr") || name.ends_with(".exr"))
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_none_or(|extension| extension != "rst")
     });
-    assert!(!files.is_empty(), "no damaged EXRs found");
+    assert!(
+        files.len() >= 180,
+        "expected the whole Damaged set, found {}",
+        files.len()
+    );
 
     // The extension matters more than it looks. Without one, OpenImageIO
     // identifies the file by content and takes a different reporting path;
@@ -473,6 +480,7 @@ fn rejects_damaged_exrs_without_crashing() {
     }
     files.extend(renamed);
 
+    let cache = ImageCache::new().unwrap();
     let mut rejected = 0usize;
     let mut survived = 0usize;
     for path in &files {
@@ -505,6 +513,57 @@ fn rejects_damaged_exrs_without_crashing() {
         match outcome {
             Ok(()) => survived += 1,
             Err(_) => rejected += 1,
+        }
+
+        // The same file through `ImageBuf`, which reads through the image
+        // cache rather than a caller-sized buffer. Only the absence of a
+        // crash is asserted; either outcome is acceptable.
+        if let Ok(mut image) = ImageBuf::from_path(path) {
+            let small = image
+                .spec()
+                .ok()
+                .and_then(|spec| spec.element_count().ok())
+                .is_some_and(|count| count <= 16_000_000);
+            if small {
+                let _ = image.read();
+            }
+        }
+
+        // And through a shared image cache, which reads tiles on demand.
+        if let Ok(spec) = cache.image_spec(path) {
+            if let Ok(window) = spec.data_window() {
+                if window
+                    .element_count()
+                    .is_ok_and(|count| count <= 16_000_000)
+                {
+                    let mut pixels = vec![0.0_f32; window.element_count().unwrap_or(0)];
+                    let _ = cache.get_pixels_into(path, window, &mut pixels);
+                }
+            }
+        }
+
+        // And as the source of `ImageOutput::copy_image_from`, whose copy
+        // reads the image itself rather than through the reader's shims. The
+        // output gets a fresh scanline spec of the same shape: a damaged
+        // header's own attributes can fail the output's open, and the read
+        // is what is under test.
+        if let Ok(mut input) = ImageInput::from_path(path) {
+            let copyable = input
+                .image_spec()
+                .ok()
+                .filter(|spec| {
+                    !spec.is_deep() && spec.element_count().is_ok_and(|count| count <= 16_000_000)
+                })
+                .and_then(|spec| {
+                    let [width, height, _] = spec.dimensions();
+                    oiio::ImageSpec::new(width, height, spec.channel_count(), spec.format()).ok()
+                });
+            if let Some(spec) = copyable {
+                let target = scratch.file("copied.exr");
+                if let Ok(mut output) = oiio::ImageOutput::create(&target, &spec) {
+                    let _ = output.copy_image_from(&mut input);
+                }
+            }
         }
     }
 
@@ -543,17 +602,18 @@ fn reads_multi_resolution_exrs() {
         };
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
 
-        let Ok(base) = input.image_spec_at(0, 0) else {
+        if input.image_spec_at(0, 0).is_err() {
             continue;
-        };
+        }
         // A ripmap has levels indexed on two axes, which OpenImageIO's linear
         // miplevel API cannot express: it reports every level at the base
-        // size. Reading those by index is not meaningful, so count and skip.
-        let second = input.image_spec_at(0, 1).ok();
-        if second.is_some_and(|spec| spec.dimensions() == base.dimensions()) {
-            ripmaps += 1;
-            println!("{name}: ripmap-like, levels do not shrink; skipped");
-            continue;
+        // size, so the crate refuses every level above 0. Count and skip.
+        if let Err(error) = input.image_spec_at(0, 1) {
+            if error.to_string().contains("RIPMAP") {
+                ripmaps += 1;
+                println!("{name}: ripmap, levels above 0 refused; skipped");
+                continue;
+            }
         }
 
         let mut level = 0;
@@ -760,4 +820,49 @@ fn image_buf_loads_real_files() {
         pixels.iter().any(|&value| value != 0.0),
         "grid.tif should not be uniformly black"
     );
+}
+
+#[test]
+fn a_10_bit_dpx_written_as_u16_tiff_keeps_16_bits() {
+    // DPX and Cineon readers record oiio:BitsPerSample=10, and the TIFF writer
+    // honours it for uint16, so an explicit U16 used to write a 10-bit file.
+    // dpx_nuke_16bits_rgba.dpx is 10-bit as well, despite its name.
+    let root = corpus_or_skip!("10-bit dpx to u16 tiff");
+    let scratch = ScratchDir::new("corpusbitdepth");
+    for name in ["dpx_nuke_10bits_rgb.dpx", "dpx_nuke_16bits_rgba.dpx"] {
+        let source = root.join("dpx").join(name);
+        if !source.is_file() {
+            eprintln!("skipping {name}: {} is absent", source.display());
+            continue;
+        }
+        let mut image = ImageBuf::from_path(&source).unwrap();
+        image.read().unwrap();
+        let spec = image.spec().unwrap();
+        assert_eq!(
+            spec.attribute("oiio:BitsPerSample"),
+            Some(&AttributeValue::Int(10)),
+            "{name} should read as 10 bits per sample"
+        );
+
+        // A value off the 10-bit grid: a 10-bit file would return 32799.
+        let [x, y, _] = spec.origin();
+        let channels = spec.channel_count() as usize;
+        let value = 32769.0 / 65535.0;
+        image.set_pixel_at(x, y, &vec![value; channels]).unwrap();
+
+        let path = scratch.file(&format!("{name}.tif"));
+        image.write_as(&path, Some(PixelFormat::U16)).unwrap();
+        let mut back = ImageBuf::from_path(&path).unwrap();
+        back.read().unwrap();
+        let back_spec = back.spec().unwrap();
+        assert_eq!(
+            back_spec.attribute("oiio:BitsPerSample"),
+            Some(&AttributeValue::Int(16)),
+            "{name} written with write_as(Some(U16)) should be a 16-bit TIFF"
+        );
+        let window = back_spec.data_window().unwrap();
+        let mut pixels = vec![0_u16; window.element_count().unwrap()];
+        back.get_pixels_into(window, &mut pixels).unwrap();
+        assert_eq!(pixels[..channels], vec![32769_u16; channels][..], "{name}");
+    }
 }

@@ -56,6 +56,30 @@ requires an error rather than a crash from each.
 Nor does it claim that `oiio-sys` is safe to use directly. That crate is the
 raw FFI surface and its functions are `unsafe` for the usual reasons.
 
+## Known read defects in older libraries
+
+In each of these the library reports success, so the read returns `Ok` with
+the wrong pixels. Each is fixed upstream; the remedy is a library that carries
+the fix.
+
+- **DDS, OpenImageIO before 3.2.** A DDS file whose pixel data is cut short
+  reads as `Ok` with every pixel zero. Fixed by
+  [PR #5402](https://github.com/AcademySoftwareFoundation/OpenImageIO/pull/5402),
+  which every 3.2 release carries, betas included. No 3.1 release carries
+  it, 3.1.20.0 included.
+- **Uncompressed OpenEXR, OpenEXR without PR #2548.** A scanline chunk stored
+  without compression and shorter than its declared size reads as `Ok`, with
+  pixels taken from memory that was never written. Fixed by OpenEXR
+  [PR #2548](https://github.com/AcademySoftwareFoundation/openexr/pull/2548)
+  (advisories GHSA-7hgm-jxjc-6hgg and GHSA-fwhm-jj7c-mx7v), released in
+  OpenEXR 3.4.14 and 3.5.0. This one is in OpenEXR, so it applies whichever
+  OpenImageIO version loads it.
+- **PFM, OpenImageIO before 3.2.3.0.** A PFM file opened without
+  configuration hints, as `ImageBuf::from_path` and `ImageInput::from_path`
+  open it, reads upside down. Fixed by
+  [PR #5644](https://github.com/AcademySoftwareFoundation/OpenImageIO/pull/5644),
+  released in 3.2.3.0 only; 3.1.20.0 does not carry it.
+
 ## Defects found in OpenImageIO
 
 Work on this binding has turned up defects in OpenImageIO itself. Where one

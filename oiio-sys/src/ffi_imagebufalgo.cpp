@@ -5,12 +5,16 @@
 #include "oiio-sys/src/imagebufalgo.rs.h"
 
 #include <OpenImageIO/color.h>
+#include <OpenImageIO/filter.h>
+#include <OpenImageIO/fmath.h>
 #include <OpenImageIO/paramlist.h>
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <string>
+#include <utility>
 
 namespace oiio {
 namespace {
@@ -1069,6 +1073,203 @@ imagebufalgo_ocionamedtransform(ImageBuf& dst, const ImageBuf& src,
     return repair_leftover_channels(dst, src, bounded, nthreads);
 }
 
+// Two ways resize_ answers a filtered resize wrongly while reporting success,
+// both decided by the filter get_resize_filter builds (imagebufalgo_xform.cpp
+// :820-850 at v3.2.3.0) and by where resize_ samples the source. The code is
+// the same in every supported library.
+//
+// UNEQUAL RADII. resize_ computes a filter radius in source pixels for each
+// axis, radi from the x ratio and radj from the y ratio (:620-621). Its
+// non-separable path, the one "disk" and "radial-lanczos3" take, positions its
+// window with radi in BOTH directions and walks it with radj rows (:783-786).
+// When the two differ, every output pixel is built from rows shifted by the
+// difference, or the walk runs past the window and, at the last output
+// pixels, past the end of the source's allocation.
+//
+// UNSAMPLED OUTPUT PIXELS. Each output column samples the source at
+// src_xf = srcfx + s * srcfw and weighs the source pixels at whole offsets i
+// from it, i in [-radi, radi], with the filter at xratio * (i - (frac - 0.5))
+// (:634-646 and :777-797), and each row likewise. When every one of those
+// weights is zero, resize_ writes 0 for the pixel: totalweight_y == 0 at :755
+// and an unweighted sum at :733 on the separable path, totalweight == 0 at
+// :803 on the other. "disk" meets this at its own default width at most
+// scale factors. Its width is the ratio on an enlargement, so its radius is
+// half a source pixel, and it counts only points strictly inside that circle
+// (filter.cpp:681): at 1.5x one column and one row in three fall exactly on
+// the edge, and 5/9 of the pixels of a constant image come out 0. Any filter
+// given a filterwidth narrow enough misses the same way.
+//
+// This repeats resize_'s float arithmetic over the columns and rows the call
+// writes, which costs one pass over each axis with the filter's taps, and
+// refuses when a pixel would be written that way. A separable filter's pixel
+// is zero exactly when its column's or its row's weights sum to zero, so
+// those sums are checked one by one. A non-separable filter's weights depend
+// on both offsets, so the check finds the output pixel farthest from any
+// source sample, measured in the filter's own units (x / (width / 2)) the
+// way the disk measures it, and evaluates the filter at all of that pixel's
+// taps. For the disk that is exact: its pixel is zero when the column's
+// nearest squared distance plus the row's is 1 or more, and the largest such
+// sum belongs to that pixel. nuke-lanczos6, which the filter table calls
+// non-separable, is built as a separable lanczos3, so it is checked as one.
+// An empty name selects blackman-harris or lanczos3, as get_resize_filter
+// does. `full` is the destination's full window and `written` the pixels
+// resize_ writes.
+static bool
+refuse_misfiltered_resize(ImageBuf& dst, const ImageSpec& srcspec,
+                          const ROI& full, const ROI& written,
+                          OIIO::string_view filtername, float filterwidth,
+                          const char* operation)
+{
+    const int dst_full_width  = full.width();
+    const int dst_full_height = full.height();
+    if (srcspec.full_width <= 0 || srcspec.full_height <= 0
+        || dst_full_width <= 0 || dst_full_height <= 0)
+        return false;
+    const float xratio = float(dst_full_width) / float(srcspec.full_width);
+    const float yratio = float(dst_full_height) / float(srcspec.full_height);
+    if (filtername.empty())
+        filtername = (xratio > 1.0f || yratio > 1.0f) ? "blackman-harris"
+                                                      : "lanczos3";
+    std::shared_ptr<const OIIO::Filter2D> filter;
+    for (int i = 0, e = OIIO::Filter2D::num_filters(); i < e && !filter; ++i) {
+        OIIO::FilterDesc fd;
+        OIIO::Filter2D::get_filterdesc(i, &fd);
+        if (OIIO::string_view(fd.name) != filtername)
+            continue;
+        const float w = filterwidth > 0.0f ? filterwidth
+                                           : fd.width * std::max(1.0f, xratio);
+        const float h = filterwidth > 0.0f ? filterwidth
+                                           : fd.width * std::max(1.0f, yratio);
+        filter = OIIO::Filter2D::create_shared(filtername, w, h);
+        if (!filter)
+            return false;
+    }
+    if (!filter)
+        return false;  // upstream reports the unknown name itself
+    const bool separable  = filter->separable();
+    const float filterrad = filter->width() / 2.0f;
+    const int radi        = (int)ceilf(filterrad / xratio);
+    const int radj        = (int)ceilf(filterrad / yratio);
+    if (!separable && radi != radj) {
+        dst.errorfmt(
+            "{}: the \"{}\" filter does not separate, and scaling {}x{} to "
+            "{}x{} gives it a radius of {} source pixels across and {} down; "
+            "OpenImageIO's non-separable resize then reads the wrong rows, "
+            "and past the source at its last pixels. Use a separable filter "
+            "such as lanczos3, or sizes that scale both axes alike",
+            operation, filtername, srcspec.full_width, srcspec.full_height,
+            dst_full_width, dst_full_height, radi, radj);
+        return true;
+    }
+
+    // One axis of resize_'s sampling, in its own order of float operations.
+    // Returns whether some written column (or row) has taps whose separable
+    // weights sum to zero; for a non-separable filter, leaves in `worst_frac`
+    // the sample position of the column whose nearest tap is farthest away,
+    // and in `worst` that tap's squared distance in the filter's units.
+    const auto scan = [&](int begin, int end, float dstf_origin,
+                          float dstf_size, float srcf_origin, float srcf_size,
+                          float ratio, int rad, float extent, bool x_axis,
+                          float& worst, float& worst_frac) {
+        const float dstpixel = 1.0f / dstf_size;
+        const int taps       = 2 * rad + 1;
+        worst                = -1.0f;
+        worst_frac           = 0.5f;
+        for (int p = begin; p < end; ++p) {
+            const float s  = (p - dstf_origin + 0.5f) * dstpixel;
+            const float sf = srcf_origin + s * srcf_size;
+            int whole;
+            const float frac = OIIO::floorfrac(sf, &whole);
+            if (separable) {
+                float total = 0.0f;
+                for (int i = 0; i < taps; ++i) {
+                    const float at = ratio * (i - rad - (frac - 0.5f));
+                    total += x_axis ? filter->xfilt(at) : filter->yfilt(at);
+                }
+                if (total == 0.0f)
+                    return true;
+            } else {
+                float nearest = std::numeric_limits<float>::max();
+                for (int i = -rad; i <= rad; ++i) {
+                    const float u = ratio * (i - (frac - 0.5f))
+                                    / (extent * 0.5f);
+                    nearest = std::min(nearest, u * u);
+                }
+                if (nearest > worst) {
+                    worst      = nearest;
+                    worst_frac = frac;
+                }
+            }
+        }
+        return false;
+    };
+
+    if (written.xbegin >= written.xend || written.ybegin >= written.yend)
+        return false;
+    float worst_x = 0.0f, frac_x = 0.5f, worst_y = 0.0f, frac_y = 0.5f;
+    bool unsampled = scan(written.xbegin, written.xend, float(full.xbegin),
+                          float(dst_full_width), float(srcspec.full_x),
+                          float(srcspec.full_width), xratio, radi,
+                          filter->width(), true, worst_x, frac_x)
+                     || scan(written.ybegin, written.yend, float(full.ybegin),
+                             float(dst_full_height), float(srcspec.full_y),
+                             float(srcspec.full_height), yratio, radj,
+                             filter->height(), false, worst_y, frac_y);
+    if (!separable) {
+        // The pixel at the worst column and the worst row, weighed as resize_
+        // weighs it (:785-795).
+        float totalweight = 0.0f;
+        for (int j = -radj; j <= radj; ++j)
+            for (int i = -radi; i <= radi; ++i) {
+                const float w = (*filter)(xratio * (i - (frac_x - 0.5f)),
+                                          yratio * (j - (frac_y - 0.5f)));
+                if (w)
+                    totalweight += w;
+            }
+        unsampled = totalweight == 0.0f;
+    }
+    if (!unsampled)
+        return false;
+    const std::string size
+        = filter->width() == filter->height()
+              ? OIIO::Strutil::fmt::format("{}", filter->width())
+              : OIIO::Strutil::fmt::format("{} by {}", filter->width(),
+                                           filter->height());
+    // A wider width is not enough for the disk: at 1.5x a width of 2 is wider
+    // than its default and still misses. Every output pixel's nearest source
+    // pixel is at most half a source pixel away on each axis, xratio / 2 and
+    // yratio / 2 in the filter's units, so a width above
+    // sqrt(xratio^2 + yratio^2) puts it strictly inside the circle. The bound
+    // is offered only when that width keeps the radii equal.
+    std::string remedy;
+    if (separable) {
+        remedy = filterwidth > 0.0f
+                     ? "Use a wider filter width, or the filter's default width"
+                     : "Use a wider filter width";
+    } else {
+        remedy = "Use a separable filter such as lanczos3";
+        if (filtername == "disk") {
+            const float reach = std::ceil(100.0f
+                                          * std::sqrt(xratio * xratio
+                                                      + yratio * yratio))
+                                / 100.0f;
+            if ((int)ceilf(reach / 2.0f / xratio)
+                == (int)ceilf(reach / 2.0f / yratio))
+                remedy += OIIO::Strutil::fmt::format(
+                    ", or a filter width above {:.2f}", reach);
+        } else if (filterwidth > 0.0f) {
+            remedy += ", or the filter's default width";
+        }
+    }
+    dst.errorfmt(
+        "{}: the \"{}\" filter at width {}, scaling {}x{} to {}x{}, reaches "
+        "no source pixel from some output pixels, and OpenImageIO's resize "
+        "writes those pixels as 0 while reporting success. {}",
+        operation, filtername, size, srcspec.full_width, srcspec.full_height,
+        dst_full_width, dst_full_height, remedy);
+    return true;
+}
+
 bool
 imagebufalgo_resize(ImageBuf& dst, const ImageBuf& src,
                     const rust::Str filtername, float filterwidth,
@@ -1078,6 +1279,29 @@ imagebufalgo_resize(ImageBuf& dst, const ImageBuf& src,
         return false;
     if (refuse_wide_destination_before_5664(dst, src, "resize"))
         return false;
+    // The full window resize_ scales into is the destination's own when it is
+    // allocated, and it writes the caller's region cut to the destination's
+    // data window, or all of that window. Otherwise IBAprep builds the
+    // destination from the region, and with IBAprep_NO_COPY_ROI_FULL its full
+    // window is the region too; with no region it is the source's, a ratio of
+    // one both ways.
+    {
+        ROI full, written;
+        if (dst.initialized()) {
+            full    = dst.roi_full();
+            written = roi.defined() ? OIIO::roi_intersection(roi, dst.roi())
+                                    : dst.roi();
+        } else if (roi.defined()) {
+            full = written = roi;
+        } else {
+            full    = src.roi_full();
+            written = src.roi();
+        }
+        if (refuse_misfiltered_resize(dst, src.spec(), full, written,
+                                      to_string_view(filtername), filterwidth,
+                                      "resize"))
+            return false;
+    }
     OIIO::ParamValueList options;
     if (filtername.size() != 0)
         options["filtername"] = std::string(filtername.data(),
@@ -1099,6 +1323,52 @@ imagebufalgo_fit(ImageBuf& dst, const ImageBuf& src, const rust::Str filtername,
     // into it (imagebufalgo_xform.cpp:1017, :1034 and :1041 at v3.2.3.0, the
     // same at every supported tag), so a pre-allocated destination of any
     // width is replaced rather than overrun.
+    if (!exact) {
+        // An inexact fit resizes into whole pixels with resize_, so the same
+        // defect applies, and rounding to whole pixels can leave the two
+        // ratios slightly apart where the aspect was kept. This repeats
+        // fit's arithmetic (imagebufalgo_xform.cpp:941-982 at v3.2.3.0) from
+        // the region IBAprep leaves it: the destination's data window, cut to
+        // the caller's region, when it is allocated, and otherwise the
+        // caller's region or, with none, the source's data window.
+        const ROI frame = dst.initialized()
+                              ? (roi.defined()
+                                     ? OIIO::roi_intersection(roi, dst.roi())
+                                     : dst.roi())
+                              : (roi.defined() ? roi : src.roi());
+        const ImageSpec& srcspec(src.spec());
+        const int fit_full_width  = frame.width();
+        const int fit_full_height = frame.height();
+        if (fit_full_width > 0 && fit_full_height > 0
+            && srcspec.full_height > 0) {
+            const float oldaspect = float(srcspec.full_width)
+                                    / srcspec.full_height;
+            const float newaspect = float(fit_full_width) / fit_full_height;
+            int resize_full_width  = fit_full_width;
+            int resize_full_height = fit_full_height;
+            OIIO::string_view mode = to_string_view(fillmode);
+            if (mode != "height" && mode != "width")
+                mode = newaspect >= oldaspect ? "height" : "width";
+            if (mode == "height")
+                resize_full_width = int(resize_full_height * oldaspect + 0.5f);
+            else
+                resize_full_height = int(resize_full_width / oldaspect + 0.5f);
+            // fit resizes into a destination whose data and full windows are
+            // both this rectangle (:1028-1034), or copies the source when
+            // nothing would move (:1041).
+            const ROI resized(frame.xbegin, frame.xbegin + resize_full_width,
+                              frame.ybegin, frame.ybegin + resize_full_height);
+            const bool resizes = resize_full_width != srcspec.full_width
+                                 || resize_full_height != srcspec.full_height
+                                 || frame.xbegin != srcspec.full_x
+                                 || frame.ybegin != srcspec.full_y;
+            if (resizes
+                && refuse_misfiltered_resize(dst, srcspec, resized, resized,
+                                             to_string_view(filtername),
+                                             filterwidth, "fit"))
+                return false;
+        }
+    }
     OIIO::ParamValueList options;
     if (filtername.size() != 0)
         options["filtername"] = std::string(filtername.data(),
@@ -1120,12 +1390,72 @@ imagebufalgo_resample(ImageBuf& dst, const ImageBuf& src, bool interpolate,
     return OIIO::ImageBufAlgo::resample(dst, src, interpolate, roi, nthreads);
 }
 
+// The alpha or depth channel an image designates, or -1 when the designation
+// names no channel the image has.
+//
+// ImageSpec's alpha_channel and z_channel are plain ints, and nothing on the
+// input side checks them against nchannels. The GIF reader designates channel
+// 4 as alpha on every four-channel image it returns (gifinput.cpp:291 at
+// v3.2.3.0, :261 at v3.1.12.0), one past the last channel, overwriting the 3
+// that default_channel_names had just set. premult, unpremult and repremult
+// test the designation only for being negative, over and zover take it from
+// the destination, and fillholes_pushpull copies the source's into its
+// pyramid; each then indexes every pixel with it. Channel 4 of a
+// four-channel pixel is the next pixel's channel 0, and at the last pixel it
+// is past the end of the buffer, all under a success return. On the Rust
+// side ImageSpec::alpha_channel already reports such a designation as
+// absent, and this gives the shims the same reading.
+int
+designated_channel(int index, int nchannels)
+{
+    return index >= 0 && index < nchannels ? index : -1;
+}
+
+// For the operations that index pixels with both designations and cannot
+// treat a missing one as absent: over and zover take alpha and depth from the
+// destination (decode_over_channels, imagebufalgo_pixelmath.cpp:2059 at
+// v3.2.3.0), and fillholes_pushpull copies the source's into the pyramid it
+// composites with over (imagebufalgo.cpp:1682). OpenImageIO refuses all three
+// when alpha is absent, and zover when depth is, so for those the refusal
+// here only says why. A depth designation that over or fillholes_pushpull
+// could have done without is refused as well rather than dropped, since the
+// sources are const here and the same rule then holds for every image. A
+// destination is checked once it is allocated; an empty one gets from IBAprep
+// only the designations it finds among the sources' channels
+// (imagebufalgo.cpp:201-227).
+bool
+refuse_phantom_channel(ImageBuf& dst, const ImageBuf& image,
+                       const char* operation, const char* which)
+{
+    if (&image == &dst && !dst.initialized())
+        return false;
+    const ImageSpec& spec(image.spec());
+    const std::pair<int, const char*> designations[] = {
+        { spec.alpha_channel, "alpha" },
+        { spec.z_channel, "depth" },
+    };
+    for (const auto& [index, role] : designations) {
+        if (index < 0 || designated_channel(index, spec.nchannels) >= 0)
+            continue;
+        dst.errorfmt("{}: the {} designates channel {} as {} but has {} "
+                     "channels, and OpenImageIO would index each pixel past "
+                     "its last channel. Copy it into an image whose "
+                     "specification designates one of its own channels",
+                     operation, which, index, role, spec.nchannels);
+        return true;
+    }
+    return false;
+}
+
 bool
 imagebufalgo_over(ImageBuf& dst, const ImageBuf& a, const ImageBuf& b,
                   const ROI& roi, int nthreads)
 {
     if (refuse_distant_pair(dst, a, b, "over")
-        || refuse_deep_mismatch(dst, a, b, "over"))
+        || refuse_deep_mismatch(dst, a, b, "over")
+        || refuse_phantom_channel(dst, a, "over", "first source")
+        || refuse_phantom_channel(dst, b, "over", "second source")
+        || refuse_phantom_channel(dst, dst, "over", "destination"))
         return false;
 
     // over has a fast path for float RGBA (imagebufalgo_pixelmath.cpp:2191-2201
@@ -1209,7 +1539,13 @@ imagebufalgo_premult(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
 {
     if (refuse_empty_region(dst, src, roi, "premult"))
         return false;
-    if (src.spec().alpha_channel < 0)
+    // An alpha designation past the source's last channel is no alpha
+    // channel, which is how ImageSpec::alpha_channel reports it, so it takes
+    // the no-alpha copy rather than reaching OpenImageIO, whose test is only
+    // for a negative one. premult_ takes both designations from the source,
+    // and depth only ever as a channel to skip, so neither the destination's
+    // designations nor the source's depth can send it out of the pixel.
+    if (designated_channel(src.spec().alpha_channel, src.nchannels()) < 0)
         return copy_instead_of_alpha_division(dst, src, roi, nthreads);
     return OIIO::ImageBufAlgo::premult(dst, src, roi, nthreads);
 }
@@ -1220,7 +1556,8 @@ imagebufalgo_unpremult(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
 {
     if (refuse_empty_region(dst, src, roi, "unpremult"))
         return false;
-    if (src.spec().alpha_channel < 0)
+    // As premult: an alpha designation past the last channel is none.
+    if (designated_channel(src.spec().alpha_channel, src.nchannels()) < 0)
         return copy_instead_of_alpha_division(dst, src, roi, nthreads);
     return OIIO::ImageBufAlgo::unpremult(dst, src, roi, nthreads);
 }
@@ -1234,8 +1571,9 @@ imagebufalgo_repremult(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
     // Unlike premult/unpremult, whose no-alpha fallback is a documented copy,
     // repremult with no alpha channel silently degenerates to a paste that
     // this file already documents as broken for offset origins. An image with
-    // no alpha cannot be re-premultiplied; say so.
-    if (src.spec().alpha_channel < 0) {
+    // no alpha cannot be re-premultiplied; say so. As for premult, an alpha
+    // designation past the last channel is none.
+    if (designated_channel(src.spec().alpha_channel, src.nchannels()) < 0) {
         dst.errorfmt("repremult: the source has no alpha channel to "
                      "re-premultiply by");
         return false;
@@ -1250,7 +1588,10 @@ imagebufalgo_zover(ImageBuf& dst, const ImageBuf& a, const ImageBuf& b,
     if (refuse_distant_pair(dst, a, b, "zover")
         || refuse_deep_mismatch(dst, a, b, "zover")
         || refuse_narrow_destination(dst, a, "zover")
-        || refuse_channel_mismatch(dst, a, b, "zover"))
+        || refuse_channel_mismatch(dst, a, b, "zover")
+        || refuse_phantom_channel(dst, a, "zover", "first source")
+        || refuse_phantom_channel(dst, b, "zover", "second source")
+        || refuse_phantom_channel(dst, dst, "zover", "destination"))
         return false;
     return OIIO::ImageBufAlgo::zover(dst, a, b, z_zeroisinf, roi, nthreads);
 }
@@ -1558,6 +1899,10 @@ imagebufalgo_fillholes_pushpull(ImageBuf& dst, const ImageBuf& src,
         dst.errorfmt("fillholes_pushpull: deep images are not supported");
         return false;
     }
+    if (refuse_phantom_channel(dst, src, "fillholes_pushpull", "source")
+        || refuse_phantom_channel(dst, dst, "fillholes_pushpull",
+                                  "destination"))
+        return false;
     try {
         dst.geterror(true);
         const bool ok = OIIO::ImageBufAlgo::fillholes_pushpull(dst, src, {},

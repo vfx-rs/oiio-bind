@@ -208,6 +208,14 @@ mod ffi {
             subimage: i32,
             miplevel: i32,
         ) -> UniquePtr<ImageSpec>;
+        /// Why `miplevel` of `subimage` is refused when it is an OpenEXR
+        /// RIPMAP level, which OpenImageIO describes at the size of level 0
+        /// and does not read correctly; empty when it is not.
+        pub fn imageinput_ripmap_refusal(
+            imageinput: Pin<&mut ImageInput>,
+            subimage: i32,
+            miplevel: i32,
+        ) -> String;
         /// Safety: must be called with a valid ioproxy pointer that outlives
         /// the returned reader.
         pub unsafe fn imageinput_open_with_ioproxy(

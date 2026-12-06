@@ -57,6 +57,16 @@ impl ImageCache {
     }
 
     /// Return the dimensions used by the cache for a subimage and mip level.
+    ///
+    /// A mip level above 0 of an OpenEXR file that stores RIPMAP levels is
+    /// refused. OpenImageIO describes each such level at the size of level 0
+    /// and answers a read of it with success and tiles it never filled, so
+    /// [`ImageCache::get_pixels_into_at`], [`ImageCache::tile`] and the
+    /// handle reads refuse the same levels. Level 0 reads normally.
+    ///
+    /// A subimage or mip level past the last one the file has is
+    /// [`Error::InvalidImageLevel`], as from
+    /// [`ImageInput::image_spec_at`](crate::ImageInput::image_spec_at).
     pub fn image_spec_at(
         &self,
         image_path: &Path,
@@ -64,6 +74,7 @@ impl ImageCache {
         mip_level: u32,
     ) -> Result<ImageSpec> {
         let filename = readable_path(image_path)?;
+        let requested = (subimage, mip_level);
         let subimage = level_index(subimage)?;
         let mip_level = level_index(mip_level)?;
         let mut error = String::new();
@@ -73,6 +84,38 @@ impl ImageCache {
             )
         });
         Self::convert_spec(spec, error, "query cached image dimensions")
+            .map_err(|error| self.level_error(image_path, requested, error))
+    }
+
+    /// The error for a query or read of `requested` (subimage, mip level)
+    /// that OpenImageIO refused.
+    ///
+    /// The cache reports a level past the last one only as message text.
+    /// Only on that failure, and for any level but the first, the request is
+    /// compared with the cache's own subimage and mip level counts: past
+    /// either one, the answer is [`Error::InvalidImageLevel`]. A file that
+    /// cannot answer the counts keeps `error`.
+    fn level_error(&self, image_path: &Path, requested: (u32, u32), error: Error) -> Error {
+        let (subimage, mip_level) = requested;
+        if requested == (0, 0) {
+            return error;
+        }
+        let past_the_end = match self.subimage_count(image_path) {
+            Ok(count) if subimage >= count => true,
+            Ok(_) => matches!(
+                self.mip_level_count(image_path, subimage),
+                Ok(count) if mip_level >= count
+            ),
+            Err(_) => false,
+        };
+        if past_the_end {
+            Error::InvalidImageLevel {
+                subimage,
+                mip_level,
+            }
+        } else {
+            error
+        }
     }
 
     /// Read a pixel region from the base image into a contiguous buffer.
@@ -90,6 +133,7 @@ impl ImageCache {
     /// Spatial coordinates outside the image's data window are accepted and
     /// zero-filled by OpenImageIO. The channel range must exist in the image.
     /// The destination length must exactly equal `roi.element_count()`.
+    /// The levels [`ImageCache::image_spec_at`] refuses are refused here too.
     pub fn get_pixels_into_at<T: Pixel>(
         &self,
         image_path: &Path,
@@ -909,6 +953,8 @@ impl<'cache> ImageHandle<'cache> {
     }
 
     /// Read a pixel region from a subimage and mip level.
+    ///
+    /// The levels [`ImageCache::image_spec_at`] refuses are refused here too.
     pub fn get_pixels_into_at<T: Pixel>(
         &self,
         subimage: u32,
@@ -1000,7 +1046,11 @@ impl<'cache> ImageHandle<'cache> {
         if succeeded {
             Ok(())
         } else {
-            Err(Error::operation("read cached pixels", error))
+            let error = Error::operation("read cached pixels", error);
+            let filename = self.filename();
+            Err(self
+                .cache
+                .level_error(Path::new(&filename), (subimage, mip_level), error))
         }
     }
 }

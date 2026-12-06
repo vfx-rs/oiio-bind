@@ -461,3 +461,403 @@ fn circular_shift_wraps_and_requires_an_empty_destination() {
         "unexpected error: {error}"
     );
 }
+
+/// A one-channel `width` x `height` image whose every pixel holds its row.
+fn rows(width: u32, height: u32) -> ImageBuf {
+    let spec = spec(width, height, 1);
+    let mut image = ImageBuf::new(&spec).unwrap();
+    let values: Vec<f32> = (0..height)
+        .flat_map(|y| std::iter::repeat_n(y as f32, width as usize))
+        .collect();
+    image
+        .set_pixels(spec.data_window().unwrap(), &values)
+        .unwrap();
+    image
+}
+
+/// resize's non-separable path ("disk", "radial-lanczos3") positions its
+/// window with the x radius in both directions and then walks it with the y
+/// radius (imagebufalgo_xform.cpp:783-786 at v3.2.3.0). When the two radii
+/// differ, the rows come out shifted, or the walk runs past the window and,
+/// at the last pixels, past the source's allocation.
+#[test]
+fn a_non_separable_resize_with_unequal_radii_is_refused_or_right() {
+    // 16x64 into 16x16 with disk: radius 1 across, 2 down. Each output row
+    // is then the mean of four source rows, 4y to 4y+3.
+    let tall = rows(16, 64);
+    let mut dst = ImageBuf::new(&spec(16, 16, 1)).unwrap();
+    match algo::resize(&mut dst, &tall, Some("disk"), None, None) {
+        Err(error) => assert!(error.to_string().contains("disk"), "{error}"),
+        Ok(()) => {
+            let out = pixels_of(&dst);
+            for y in 0..16 {
+                for x in 0..16 {
+                    let (got, want) = (out[y * 16 + x], 4.0 * y as f32 + 1.5);
+                    assert!((got - want).abs() < 1e-3, "({x},{y}) = {got}, want {want}");
+                }
+            }
+        }
+    }
+
+    // 64x16 into 16x16: radius 2 across, 1 down. Each output row is its own
+    // source row.
+    let wide = rows(64, 16);
+    for filter in ["disk", "radial-lanczos3"] {
+        let mut dst = ImageBuf::new(&spec(16, 16, 1)).unwrap();
+        match algo::resize(&mut dst, &wide, Some(filter), None, None) {
+            Err(error) => assert!(error.to_string().contains(filter), "{error}"),
+            Ok(()) => {
+                let out = pixels_of(&dst);
+                for y in 0..16 {
+                    let got = out[y * 16 + 8];
+                    assert!((got - y as f32).abs() < 1e-3, "{filter}: row {y} = {got}");
+                }
+            }
+        }
+    }
+
+    // An empty destination sized by the region takes the same path.
+    let mut dst = ImageBuf::empty().unwrap();
+    let region = oiio::Roi::new(0..16, 0..16, 0..1, 0..1).unwrap();
+    match algo::resize(&mut dst, &tall, Some("disk"), None, Some(region)) {
+        Err(error) => assert!(error.to_string().contains("disk"), "{error}"),
+        Ok(()) => {
+            let out = pixels_of(&dst);
+            assert!((out[0] - 1.5).abs() < 1e-3, "region-sized: {}", out[0]);
+        }
+    }
+}
+
+/// An inexact fit rounds the resized size to whole pixels, so its two ratios
+/// differ slightly and a non-separable filter meets the same defect: 100x101
+/// into 25x25 is radius 2 across and 3 down with disk.
+#[test]
+fn an_inexact_fit_with_a_non_separable_filter_and_unequal_radii_is_refused() {
+    let source = filled(100, 101, &[0.5]);
+    let mut dst = ImageBuf::new(&spec(25, 25, 1)).unwrap();
+    let error = algo::fit(
+        &mut dst,
+        &source,
+        Some("disk"),
+        None,
+        FitMode::Letterbox,
+        false,
+        None,
+    )
+    .unwrap_err();
+    println!("inexact fit with disk: {error}");
+    assert!(error.to_string().contains("disk"), "{error}");
+
+    // The exact fit warps instead, and is not affected.
+    let mut dst = ImageBuf::new(&spec(25, 25, 1)).unwrap();
+    algo::fit(
+        &mut dst,
+        &source,
+        Some("disk"),
+        None,
+        FitMode::Letterbox,
+        true,
+        None,
+    )
+    .unwrap();
+}
+
+/// The refusal is about the filter object and the two radii, nothing wider.
+#[test]
+fn a_resize_whose_radii_agree_or_whose_filter_separates_still_runs() {
+    let tall = rows(16, 64);
+    // Separable filters, including nuke-lanczos6, which the filter table
+    // calls non-separable but which is built as a separable lanczos3.
+    for filter in ["box", "lanczos3", "nuke-lanczos6"] {
+        let mut dst = ImageBuf::new(&spec(16, 16, 1)).unwrap();
+        algo::resize(&mut dst, &tall, Some(filter), None, None)
+            .unwrap_or_else(|error| panic!("{filter}: {error}"));
+    }
+    // disk at the same ratio both ways.
+    let square = filled(64, 64, &[0.25]);
+    let mut dst = ImageBuf::new(&spec(16, 16, 1)).unwrap();
+    algo::resize(&mut dst, &square, Some("disk"), None, None).unwrap();
+    for value in pixels_of(&dst) {
+        assert!((value - 0.25).abs() < 1e-5, "{value}");
+    }
+    // And a fit whose ratios round to the same radius.
+    let source = filled(100, 100, &[0.5]);
+    let mut dst = ImageBuf::new(&spec(25, 25, 1)).unwrap();
+    algo::fit(
+        &mut dst,
+        &source,
+        Some("disk"),
+        None,
+        FitMode::Letterbox,
+        false,
+        None,
+    )
+    .unwrap();
+}
+
+/// Every pixel of `image` is 1.0, which is what a constant 1.0 source must
+/// resize to under any normalised filter.
+fn assert_all_one(image: &ImageBuf, what: &str) {
+    let values = pixels_of(image);
+    let off = values.iter().filter(|v| (**v - 1.0).abs() > 1e-4).count();
+    assert_eq!(
+        off,
+        0,
+        "{what}: {off} of {} pixels are not 1.0",
+        values.len()
+    );
+}
+
+/// Where resize_ samples the source along one axis, as the fraction of a
+/// source pixel past its floor (imagebufalgo_xform.cpp:636-639 and :776-779
+/// at v3.2.3.0), for full windows at the origin. The same float operations in
+/// the same order.
+fn sample_fractions(src: u32, dst: u32) -> Vec<f32> {
+    let (srcf, dstf) = (src as f32, dst as f32);
+    let pixel = 1.0_f32 / dstf;
+    (0..dst)
+        .map(|x| {
+            let s = (x as f32 - 0.0 + 0.5) * pixel;
+            let sf = 0.0 + s * srcf;
+            sf - sf.floor()
+        })
+        .collect()
+}
+
+/// The radius resize_ walks, in whole source pixels (:620).
+fn tap_radius(width: f32, ratio: f32) -> i32 {
+    (width / 2.0 / ratio).ceil() as i32
+}
+
+/// Whether a square `src` to `dst` resize with "disk" leaves some output
+/// pixel with no weight at all, worked out without OpenImageIO. The disk
+/// counts a tap when (x / (w/2))^2 + (y / (h/2))^2 < 1 (filter.cpp:677-682),
+/// so a pixel is unweighted when its column's nearest tap and its row's
+/// nearest tap already sum to 1 or more.
+fn disk_leaves_unweighted_pixels(src: u32, dst: u32, width: Option<f32>) -> bool {
+    let ratio = dst as f32 / src as f32;
+    let w = width.unwrap_or(1.0 * ratio.max(1.0));
+    let rad = tap_radius(w, ratio);
+    let nearest: Vec<f32> = sample_fractions(src, dst)
+        .into_iter()
+        .map(|frac| {
+            (-rad..=rad)
+                .map(|i| {
+                    let u = ratio * (i as f32 - (frac - 0.5)) / (w * 0.5);
+                    u * u
+                })
+                .fold(f32::MAX, f32::min)
+        })
+        .collect();
+    let worst = nearest.iter().copied().fold(f32::MIN, f32::max);
+    // Square, so the worst row is the worst column.
+    worst + worst >= 1.0
+}
+
+/// The same question for "box", which separates: a column (or row) is
+/// unweighted when none of its taps lies within half the width, inclusive
+/// (filter.cpp:67-70).
+fn box_leaves_unweighted_pixels(src: u32, dst: u32, width: Option<f32>) -> bool {
+    let ratio = dst as f32 / src as f32;
+    let w = width.unwrap_or(1.0 * ratio.max(1.0));
+    let rad = tap_radius(w, ratio);
+    sample_fractions(src, dst).into_iter().any(|frac| {
+        (0..2 * rad + 1).all(|i| (ratio * ((i - rad) as f32 - (frac - 0.5))).abs() > w * 0.5)
+    })
+}
+
+/// resize writes 0 into every output pixel whose filter reaches no source
+/// pixel and reports success. "disk" does that at its own default width at
+/// most scale factors, and any filter does with a narrow enough width. The
+/// cases below are measured on 3.1.12 and 3.2.3; the constant 1.0 source
+/// makes every wrong pixel visible.
+#[test]
+fn a_resize_that_leaves_output_pixels_unweighted_is_refused() {
+    let refused = |src: (u32, u32), dst: (u32, u32), filter: &str, width: Option<f32>| {
+        let source = filled(src.0, src.1, &[1.0]);
+        let mut out = ImageBuf::new(&spec(dst.0, dst.1, 1)).unwrap();
+        match algo::resize(&mut out, &source, Some(filter), width, None) {
+            Err(error) => {
+                println!("{filter} {width:?} {src:?} -> {dst:?}: {error}");
+                assert!(error.to_string().contains(filter), "{error}");
+                assert!(error.to_string().contains("no source pixel"), "{error}");
+            }
+            Ok(()) => {
+                let values = pixels_of(&out);
+                let zeros = values.iter().filter(|v| **v == 0.0).count();
+                panic!(
+                    "{filter} {width:?} {src:?} -> {dst:?} ran, and {zeros} of {} pixels are 0",
+                    values.len()
+                );
+            }
+        }
+    };
+    let runs = |src: (u32, u32), dst: (u32, u32), filter: &str, width: Option<f32>| {
+        let source = filled(src.0, src.1, &[1.0]);
+        let mut out = ImageBuf::new(&spec(dst.0, dst.1, 1)).unwrap();
+        algo::resize(&mut out, &source, Some(filter), width, None)
+            .unwrap_or_else(|error| panic!("{filter} {width:?} {src:?} -> {dst:?}: {error}"));
+        assert_all_one(&out, &format!("{filter} {width:?} {src:?} -> {dst:?}"));
+    };
+
+    // disk at its default width: 1.5x leaves 5/9 of the pixels 0, 2x and 3x
+    // are whole, and a mild reduction misses as well.
+    refused((384, 384), (576, 576), "disk", None);
+    runs((384, 384), (768, 768), "disk", None);
+    runs((384, 384), (1152, 1152), "disk", None);
+    refused((384, 384), (300, 300), "disk", None);
+    // Equal ratios both ways pass the radius check and still miss.
+    refused((384, 256), (576, 384), "disk", None);
+    // A disk a little wider than its default 1.5 still misses at 1.5x; the
+    // refusal names a width that does not.
+    refused((384, 384), (576, 576), "disk", Some(2.0));
+    let error = algo::resize(
+        &mut ImageBuf::new(&spec(576, 576, 1)).unwrap(),
+        &filled(384, 384, &[1.0]),
+        Some("disk"),
+        Some(2.0),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("a filter width above 2.13"),
+        "{error}"
+    );
+    runs((384, 384), (576, 576), "disk", Some(2.13));
+    // radial-lanczos3 reaches far enough at its default width, but not at 1.
+    runs((384, 384), (576, 576), "radial-lanczos3", None);
+    refused((384, 384), (576, 576), "radial-lanczos3", Some(1.0));
+    // A separable filter misses the same way when its width is too narrow.
+    refused((384, 384), (576, 576), "box", Some(1.0));
+    runs((384, 384), (576, 576), "lanczos3", None);
+
+    // A destination sized by the region takes the same path.
+    let source = filled(384, 384, &[1.0]);
+    let mut out = ImageBuf::empty().unwrap();
+    let region = oiio::Roi::new(0..576, 0..576, 0..1, 0..1).unwrap();
+    let error = algo::resize(&mut out, &source, Some("disk"), None, Some(region)).unwrap_err();
+    assert!(error.to_string().contains("no source pixel"), "{error}");
+
+    // An inexact fit resizes with resize_, so it is refused the same way;
+    // fitting into twice the size is whole.
+    let mut out = ImageBuf::new(&spec(576, 576, 1)).unwrap();
+    let error = algo::fit(
+        &mut out,
+        &source,
+        Some("disk"),
+        None,
+        FitMode::Letterbox,
+        false,
+        None,
+    )
+    .unwrap_err();
+    println!("inexact fit 384 -> 576 with disk: {error}");
+    assert!(error.to_string().contains("no source pixel"), "{error}");
+    let mut out = ImageBuf::new(&spec(768, 768, 1)).unwrap();
+    algo::fit(
+        &mut out,
+        &source,
+        Some("disk"),
+        None,
+        FitMode::Letterbox,
+        false,
+        None,
+    )
+    .unwrap();
+    assert_all_one(&out, "inexact fit 384 -> 768 with disk");
+}
+
+/// Over a grid of square sizes, resize runs exactly when no output pixel is
+/// left unweighted. Every call that runs is checked pixel by pixel on a
+/// constant 1.0 source, and every refusal is checked against the arithmetic
+/// above, which does not go through OpenImageIO.
+#[test]
+fn a_resize_is_refused_exactly_when_it_would_leave_pixels_unweighted() {
+    type Predicate = fn(u32, u32, Option<f32>) -> bool;
+    let cases: [(&str, Option<f32>, Option<Predicate>); 4] = [
+        ("disk", None, Some(disk_leaves_unweighted_pixels)),
+        ("disk", Some(2.0), Some(disk_leaves_unweighted_pixels)),
+        ("box", Some(1.0), Some(box_leaves_unweighted_pixels)),
+        // Reaches a source pixel from everywhere at its default width, so
+        // nothing may be refused.
+        ("radial-lanczos3", None, None),
+    ];
+    for (filter, width, predicate) in cases {
+        let (mut ran, mut refused) = (0, 0);
+        for src in 1..=24_u32 {
+            let source = filled(src, src, &[1.0]);
+            for dst in 1..=48_u32 {
+                let expected = predicate.is_some_and(|leaves| leaves(src, dst, width));
+                let what = format!("{filter} {width:?} {src} -> {dst}");
+                let mut out = ImageBuf::new(&spec(dst, dst, 1)).unwrap();
+                match algo::resize(&mut out, &source, Some(filter), width, None) {
+                    Ok(()) => {
+                        ran += 1;
+                        assert_all_one(&out, &what);
+                        assert!(!expected, "{what}: ran and is whole, but predicted to miss");
+                    }
+                    Err(error) => {
+                        refused += 1;
+                        assert!(
+                            error.to_string().contains("no source pixel"),
+                            "{what}: {error}"
+                        );
+                        assert!(
+                            expected,
+                            "{what}: refused, but every pixel is reached: {error}"
+                        );
+                    }
+                }
+            }
+        }
+        println!("{filter} {width:?}: {ran} ran, {refused} refused");
+        assert!(ran > 0, "{filter} {width:?}: nothing ran");
+        if predicate.is_some() {
+            assert!(refused > 0, "{filter} {width:?}: nothing refused");
+        }
+    }
+}
+
+/// The width the disk refusal names, and any width more than 1.42 times the
+/// scale factor, reaches a source pixel from every output pixel: over the
+/// same grid, each resize the disk is refused at its default width runs whole
+/// at the width its refusal names, and every resize runs whole at 1.42 times
+/// the scale factor.
+#[test]
+fn a_disk_at_the_width_its_refusal_names_reaches_every_pixel() {
+    let (mut named, mut ran) = (0, 0);
+    for src in 1..=24_u32 {
+        let source = filled(src, src, &[1.0]);
+        for dst in 1..=48_u32 {
+            let mut out = ImageBuf::new(&spec(dst, dst, 1)).unwrap();
+            if let Err(error) = algo::resize(&mut out, &source, Some("disk"), None, None) {
+                let message = error.to_string();
+                let at = message
+                    .find("a filter width above ")
+                    .unwrap_or_else(|| panic!("disk {src} -> {dst} names no width: {message}"));
+                let digits: String = message[at + "a filter width above ".len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect();
+                let width: f32 = digits.parse().unwrap_or_else(|e| {
+                    panic!("disk {src} -> {dst}: {e} parsing {digits:?} in {message}")
+                });
+                let what = format!("disk at the named width {width}, {src} -> {dst}");
+                let mut out = ImageBuf::new(&spec(dst, dst, 1)).unwrap();
+                algo::resize(&mut out, &source, Some("disk"), Some(width), None)
+                    .unwrap_or_else(|error| panic!("{what}: {error}"));
+                assert_all_one(&out, &what);
+                named += 1;
+            }
+            let width = 1.42 * dst as f32 / src as f32;
+            let what = format!("disk at width {width}, {src} -> {dst}");
+            let mut out = ImageBuf::new(&spec(dst, dst, 1)).unwrap();
+            algo::resize(&mut out, &source, Some("disk"), Some(width), None)
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+            assert_all_one(&out, &what);
+            ran += 1;
+        }
+    }
+    println!("{named} refusals named a width that runs, {ran} ran at 1.42x");
+    assert!(named > 0, "the disk was never refused at its default width");
+}

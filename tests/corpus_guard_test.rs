@@ -1607,3 +1607,305 @@ fn every_mip_level_of_a_colour_coded_pyramid_reads_as_itself() {
         }
     }
 }
+
+/// Every level above 0 of an OpenEXR RIPMAP file is refused, wherever the
+/// crate takes a mip level, and a MIP-mapped file beside it is not.
+///
+/// `MultiResolution/Kapaa.exr` stores RIPMAP levels, one for every pair of x
+/// and y reductions. OpenImageIO reads mip level m as rip level (m, m) but
+/// leaves the size of a RIPMAP level as a FIXME, so it reports all eleven
+/// levels at 799x546, the size of level 0. Before the refusal a whole-level
+/// read failed inside OpenEXR, a tile-aligned region past the level's true
+/// 400x273 edge returned zeros with success, and `ImageCache` returned
+/// success with tiles OpenImageIO had allocated and never filled.
+/// `ColorCodedLevels.exr` from the same set is the control: an ordinary MIP
+/// pyramid, every level of which must still answer through every entry point.
+#[test]
+fn ripmap_levels_above_zero_are_refused_and_mip_levels_are_not() {
+    let Some(root) = corpus_root(EXR_IMAGES) else {
+        skip(&format!("set {EXR_IMAGES}"));
+        return;
+    };
+    let ripmap = root.join("MultiResolution/Kapaa.exr");
+    let mipmap = root.join("MultiResolution/ColorCodedLevels.exr");
+    for path in [&ripmap, &mipmap] {
+        if !path.is_file() {
+            skip(&format!("{} is not in the corpus", path.display()));
+            return;
+        }
+    }
+
+    let refused = |what: &str, level: u32, result: oiio::Result<()>| match result {
+        Ok(()) => panic!("{what} answered level {level} of a RIPMAP file"),
+        Err(error) => assert!(
+            error.to_string().contains("RIPMAP"),
+            "{what} at level {level} failed, but not with the RIPMAP refusal: {error}"
+        ),
+    };
+
+    let cache = oiio::ImageCache::new().expect("could not make a cache");
+    let levels = cache
+        .mip_level_count(&ripmap, 0)
+        .expect("the cache should count the RIPMAP file's levels");
+    assert!(
+        levels > 1,
+        "Kapaa.exr should report several levels: {levels}"
+    );
+
+    // Level 0 is an ordinary image, and every entry point still reads it.
+    let mut input = oiio::ImageInput::from_path(&ripmap).expect("could not open Kapaa.exr");
+    let base = input.image_spec_at(0, 0).expect("level 0 should describe");
+    let window = base.data_window().unwrap();
+    let mut whole = vec![0.0_f32; base.element_count().unwrap()];
+    input
+        .read_image_into_at(0, 0, &mut whole)
+        .expect("level 0 should read through ImageInput");
+    let mut buffer = ImageBuf::from_path(&ripmap).expect("level 0 should attach");
+    buffer.read().expect("level 0 should read through ImageBuf");
+    cache
+        .get_pixels_into_at(&ripmap, 0, 0, window, &mut whole)
+        .expect("level 0 should read through the cache");
+    let handle = cache.handle(&ripmap).expect("could not resolve a handle");
+    handle
+        .get_pixels_into_at(0, 0, window, &mut whole)
+        .expect("level 0 should read through a handle");
+
+    // One tile of level 1 that lies wholly outside its true 400x273 area: the
+    // read that used to succeed with zeros.
+    let past_the_edge = Roi::new(448..512, 0..64, 0..1, 0..base.channel_count()).unwrap();
+    let mut tile = vec![0.0_f32; past_the_edge.element_count().unwrap()];
+    let state = cache
+        .thread_state()
+        .expect("could not make per-thread state");
+    for level in [1, levels - 1] {
+        refused(
+            "ImageInput::image_spec_at",
+            level,
+            input.image_spec_at(0, level).map(|_| ()),
+        );
+        refused(
+            "ImageInput::read_image_into_at",
+            level,
+            input.read_image_into_at(0, level, &mut whole),
+        );
+        refused(
+            "ImageInput::read_region_into_at",
+            level,
+            input.read_region_into_at(0, level, past_the_edge, &mut tile),
+        );
+        refused(
+            "ImageInput::read_native_image_at",
+            level,
+            input.read_native_image_at(0, level).map(|_| ()),
+        );
+        refused(
+            "ImageBuf::from_path_at",
+            level,
+            ImageBuf::from_path_at(&ripmap, 0, level).map(|_| ()),
+        );
+        refused("ImageBuf::read_at", level, buffer.read_at(0, level, None));
+        refused(
+            "ImageBuf::read_channels_at",
+            level,
+            buffer.read_channels_at(0, level, 0..1, None),
+        );
+        refused(
+            "ImageCache::image_spec_at",
+            level,
+            cache.image_spec_at(&ripmap, 0, level).map(|_| ()),
+        );
+        refused(
+            "ImageCache::get_pixels_into_at",
+            level,
+            cache.get_pixels_into_at(&ripmap, 0, level, window, &mut whole),
+        );
+        refused(
+            "ImageCache::tile",
+            level,
+            cache.tile(&ripmap, 0, level, [0, 0, 0], 0..1).map(|_| ()),
+        );
+        refused(
+            "ImageHandle::get_pixels_into_at",
+            level,
+            handle.get_pixels_into_at(0, level, past_the_edge, &mut tile),
+        );
+        refused(
+            "ImageHandle::get_pixels_into_with",
+            level,
+            handle.get_pixels_into_with(&state, 0, level, past_the_edge, &mut tile),
+        );
+    }
+    // A refusal leaves the buffer where it was.
+    assert_eq!(buffer.mip_level(), 0);
+    buffer
+        .read()
+        .expect("level 0 should still read after a refusal");
+
+    // The control answers on every level, through every entry point.
+    let count = cache
+        .mip_level_count(&mipmap, 0)
+        .expect("the cache should count the pyramid's levels");
+    assert!(count > 3, "the pyramid should have several levels: {count}");
+    let mut input = oiio::ImageInput::from_path(&mipmap).expect("could not open the pyramid");
+    let handle = cache.handle(&mipmap).expect("could not resolve a handle");
+    for level in 0..count {
+        let spec = input
+            .image_spec_at(0, level)
+            .unwrap_or_else(|error| panic!("pyramid level {level}: {error}"));
+        let cached = cache
+            .image_spec_at(&mipmap, 0, level)
+            .unwrap_or_else(|error| panic!("cached pyramid level {level}: {error}"));
+        assert_eq!(cached.dimensions(), spec.dimensions());
+        let region = spec.data_window().unwrap();
+        let mut pixels = vec![0.0_f32; spec.element_count().unwrap()];
+        input
+            .read_image_into_at(0, level, &mut pixels)
+            .unwrap_or_else(|error| panic!("pyramid level {level}: {error}"));
+        cache
+            .get_pixels_into_at(&mipmap, 0, level, region, &mut pixels)
+            .unwrap_or_else(|error| panic!("cached pyramid level {level}: {error}"));
+        handle
+            .get_pixels_into_at(0, level, region, &mut pixels)
+            .unwrap_or_else(|error| panic!("pyramid level {level} by handle: {error}"));
+        let mut image = ImageBuf::from_path_at(&mipmap, 0, level)
+            .unwrap_or_else(|error| panic!("pyramid level {level}: {error}"));
+        image
+            .read()
+            .unwrap_or_else(|error| panic!("pyramid level {level}: {error}"));
+        assert_eq!(image.spec().unwrap().dimensions(), spec.dimensions());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A designated channel the image does not have
+// ---------------------------------------------------------------------------
+
+/// Every pixel of `image` as F32, in channel order.
+fn all_pixels(image: &ImageBuf) -> Vec<f32> {
+    let window = data_window(image);
+    let mut pixels = vec![
+        0.0_f32;
+        window
+            .element_count()
+            .expect("a window that fits in memory")
+    ];
+    image
+        .get_pixels_into(window, &mut pixels)
+        .expect("a read image gives up its pixels");
+    pixels
+}
+
+/// GIF's alpha designation names a fifth channel on a four-channel image.
+///
+/// OpenImageIO's GIF reader sets `alpha_channel = 4` on every image it
+/// returns (`gifinput.cpp:291` at v3.2.3.0), one past the last channel, and
+/// premult, unpremult, repremult, over, zover and fillholes_pushpull index
+/// every pixel with it: channel 4 of one pixel is channel 0 of the next, and
+/// the last pixel's is past the end of the buffer. `ImageSpec::alpha_channel`
+/// already says `None`, so premult and unpremult must do what they do with no
+/// alpha, which is copy; repremult must refuse as it does with no alpha; and
+/// the three that need the channel must refuse rather than composite by the
+/// neighbour's first channel. Then the remedy the refusal names has to work.
+///
+/// The logo is the file to use: it has transparent pixels, so a premult that
+/// read the right channel would change it, and a copy must not.
+#[test]
+fn a_gif_alpha_designation_past_the_last_channel_is_no_alpha_channel() {
+    if !oiio::config::format_names()
+        .iter()
+        .any(|name| name == "gif")
+    {
+        // Not a corpus problem, so not a failure under
+        // OIIO_BIND_REQUIRE_CORPUS: the library was built without the reader.
+        eprintln!("skipping: this OpenImageIO has no GIF reader");
+        return;
+    }
+    let Some(gif) = load(OIIO_IMAGES, "gif/gif_oiio_logo_with_alpha.gif") else {
+        return;
+    };
+    let spec = gif.spec().unwrap();
+    assert_eq!(spec.channel_count(), 4);
+    assert_eq!(
+        spec.alpha_channel(),
+        None,
+        "the file's designation names no channel, so the crate reports none"
+    );
+    let original = all_pixels(&gif);
+    let transparent = original.chunks(4).filter(|pixel| pixel[3] < 1.0).count();
+    assert!(
+        transparent > 0,
+        "the fixture has to hold transparent pixels for a copy to be told apart"
+    );
+
+    // premult and unpremult with no alpha copy the source unchanged.
+    type Operation = fn(&mut ImageBuf, &ImageBuf, Option<Roi>) -> oiio::Result<()>;
+    for (name, operation) in [
+        ("premult", algo::premult as Operation),
+        ("unpremult", algo::unpremult as Operation),
+    ] {
+        let mut dst = ImageBuf::empty().unwrap();
+        operation(&mut dst, &gif, None).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let result = all_pixels(&dst);
+        let changed = result
+            .iter()
+            .zip(&original)
+            .filter(|(got, want)| got != want)
+            .count();
+        assert_eq!(
+            changed, 0,
+            "{name} of an image with no alpha channel is a copy, but {changed} \
+             values changed"
+        );
+    }
+
+    // repremult refuses, as it does for any source with no alpha.
+    let mut dst = ImageBuf::empty().unwrap();
+    let error = algo::repremult(&mut dst, &gif, None)
+        .expect_err("repremult of an image with no alpha channel")
+        .to_string();
+    assert!(error.contains("no alpha channel"), "{error}");
+
+    // The three that need the channel refuse, naming it. An empty destination
+    // was already refused by OpenImageIO; one that carries the designation,
+    // as a copy of the file does, was not.
+    let mut dst = gif.try_clone().unwrap();
+    let error = algo::over(&mut dst, &gif, &gif, None)
+        .expect_err("over into a copy of the file")
+        .to_string();
+    assert!(error.contains("designates channel 4 as alpha"), "{error}");
+
+    let mut dst = gif.try_clone().unwrap();
+    let error = algo::zover(&mut dst, &gif, &gif, false, None)
+        .expect_err("zover into a copy of the file")
+        .to_string();
+    assert!(error.contains("designates channel 4 as alpha"), "{error}");
+
+    let mut dst = ImageBuf::new(&spec.clone().with_alpha_channel(Some(3)).unwrap()).unwrap();
+    let error = algo::fillholes_pushpull(&mut dst, &gif)
+        .expect_err("fillholes_pushpull from the file")
+        .to_string();
+    assert!(
+        error.contains("the source designates channel 4 as alpha"),
+        "{error}"
+    );
+
+    // The remedy the refusals name: copy into an image whose specification
+    // designates channel 3, after which premult is a premult.
+    let mut fixed = ImageBuf::new(&spec.with_alpha_channel(Some(3)).unwrap()).unwrap();
+    algo::copy(&mut fixed, &gif, None, None).unwrap();
+    assert_eq!(fixed.spec().unwrap().alpha_channel(), Some(3));
+    let mut premultiplied = ImageBuf::empty().unwrap();
+    algo::premult(&mut premultiplied, &fixed, None).unwrap();
+    let result = all_pixels(&premultiplied);
+    let mut worst = 0.0_f32;
+    for (got, want) in result.chunks(4).zip(original.chunks(4)) {
+        for c in 0..3 {
+            worst = worst.max((got[c] - want[c] * want[3]).abs());
+        }
+        worst = worst.max((got[3] - want[3]).abs());
+    }
+    assert!(
+        worst <= 1.0 / 255.0 + 1e-6,
+        "premult by channel 3 should multiply colour by it, worst error {worst}"
+    );
+}

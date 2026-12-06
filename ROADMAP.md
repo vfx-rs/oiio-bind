@@ -385,5 +385,8 @@ On 3.2.3.0 the guards for #5638, #5648 and #5661, and the `demosaic`
 negative-origin guard (fixed by PR #5680), stand down, so those calls answer as
 the library does there; older libraries keep them.
 
+A second pass over 3.2.3.0 added about two dozen more guards and repairs,
+listed under Unreleased in `CHANGELOG.md`.
+
 The project intentionally does not try to generate bindings for every OIIO C++
 template or expose raw C++ pointer semantics through the safe crate.

@@ -167,6 +167,11 @@ impl TextureConfig {
 
     /// The data format to write. Unset, the texture keeps the input's.
     ///
+    /// A chosen format also sets the bit depth: a source read from a 10-bit
+    /// DPX or Cineon file carries an `oiio:BitsPerSample` of 10, and a U16
+    /// texture is still written with 16 bits. An `oiio:BitsPerSample` set
+    /// with [`with_attribute`](Self::with_attribute) is used instead.
+    ///
     /// The output format has the last word, and takes it silently. A `.tx` is
     /// a TIFF, and OpenImageIO's TIFF writer turns a request for `half` into
     /// `float` unless the `tiff:half` attribute is set; an OpenEXR turns a
@@ -350,6 +355,26 @@ impl TextureConfig {
                 ));
             }
             sys::imageio::imagespec_set_format(pinned.as_mut(), format.to_sys());
+
+            // A source read from a 10-bit DPX or Cineon file carries an
+            // `oiio:BitsPerSample` of 10. make_texture copies the source's
+            // attributes to the texture (maketexture.cpp:1552 at v3.2.3.0,
+            // 1548 at v3.1.12.0) and the TIFF writer honours that one for
+            // uint16, so a request for U16 wrote 10 bits. The configuration's
+            // attributes are merged over the source's (maketexture.cpp:2015
+            // at v3.2.3.0, 2004 at v3.1.12.0), so naming the chosen format's
+            // own depth here lets the format win. A caller's own value is
+            // kept.
+            if let Some(bytes) = format.byte_size() {
+                if !self
+                    .attributes
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("oiio:BitsPerSample"))
+                {
+                    let bits = i32::try_from(bytes * 8).unwrap_or(i32::MAX);
+                    AttributeValue::Int(bits).write(pinned.as_mut(), "oiio:BitsPerSample")?;
+                }
+            }
         }
 
         if let Some(tile) = self.tile {
@@ -904,6 +929,14 @@ impl TextureSystem {
     ///
     /// One value per channel is written to `result`, whose length decides how
     /// many channels are read.
+    ///
+    /// An OpenEXR file that stores RIPMAP levels is not a usable texture.
+    /// OpenImageIO describes each of its levels at the size of level 0, so a
+    /// lookup whose derivatives select a level above 0 samples that level at
+    /// the wrong size and returns wrong values with success. The readers that
+    /// take a level, [`ImageInput`](crate::ImageInput), [`ImageBuf`] and
+    /// [`ImageCache`](crate::ImageCache), refuse those levels; a lookup
+    /// cannot, because OpenImageIO chooses the level inside it.
     pub fn texture(
         &self,
         texture_path: &Path,

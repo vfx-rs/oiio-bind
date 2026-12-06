@@ -59,6 +59,8 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/ffi_deep_guard.h");
     println!("cargo:rerun-if-changed=src/ffi_jpeg2000_guard.h");
     println!("cargo:rerun-if-changed=src/ffi_null_query_guard.h");
+    println!("cargo:rerun-if-changed=src/ffi_plugin_catalog.h");
+    println!("cargo:rerun-if-changed=src/ffi_ripmap_guard.h");
 
     for name in NAMES {
         println!("cargo:rerun-if-changed=src/{name}.rs");

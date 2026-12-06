@@ -2170,6 +2170,20 @@ pub enum ChannelSource {
 /// wanted size — an empty buffer has nothing to resize into. `filter_name` is
 /// an OpenImageIO filter such as `"lanczos3"`, `"blackman-harris"` or
 /// `"box"`; `None` lets OpenImageIO pick one suited to the scale factor.
+///
+/// A call that would leave an output pixel whose filter reaches no source
+/// pixel is refused: OpenImageIO writes such a pixel as 0 and reports
+/// success. `"disk"` does this at its own default width at most scale
+/// factors (enlarging 1.5 or 4 times, or reducing 384 pixels to 300, while
+/// 2x and 3x are whole), and any filter does with a narrow enough
+/// `filter_width`. A separable filter such as `"lanczos3"` at its default
+/// width avoids it. For `"disk"` a width a little wider than its default is
+/// not enough: it counts only source pixels strictly inside its circle, so
+/// enlarging 1.5 times still misses at a width of 2. Given a `filter_width`
+/// more than 1.42 times the larger scale factor (above 2.13 at 1.5x), the
+/// disk reaches a source pixel from every output pixel. A non-separable filter
+/// (`"disk"`, `"radial-lanczos3"`) is also refused when the two scale factors
+/// give it a different radius, in whole source pixels, across than down.
 pub fn resize(
     dst: &mut ImageBuf,
     src: &ImageBuf,
@@ -2192,6 +2206,11 @@ pub fn resize(
 }
 
 /// Resize to fit inside the destination, preserving the aspect ratio.
+///
+/// With `exact` false the image is resized to whole pixels by the same code
+/// as [`resize`], and refused in the same cases: a filter that reaches no
+/// source pixel from some output pixels, or a non-separable filter whose
+/// radius differs across and down.
 pub fn fit(
     dst: &mut ImageBuf,
     src: &ImageBuf,
@@ -2258,6 +2277,10 @@ pub fn over(dst: &mut ImageBuf, a: &ImageBuf, b: &ImageBuf, roi: Option<Roi>) ->
 }
 
 /// Multiply the colour channels by alpha.
+///
+/// A source with no alpha channel is copied unchanged, and that includes one
+/// whose designation names a channel it does not have, such as a GIF: see
+/// [`ImageSpec::alpha_channel`](crate::ImageSpec::alpha_channel).
 pub fn premult(dst: &mut ImageBuf, src: &ImageBuf, roi: Option<Roi>) -> Result<()> {
     let roi = region_in(roi, dst)?;
     let succeeded = unsafe {
@@ -2267,6 +2290,8 @@ pub fn premult(dst: &mut ImageBuf, src: &ImageBuf, roi: Option<Roi>) -> Result<(
 }
 
 /// Divide the colour channels by alpha, undoing [`premult`].
+///
+/// A source with no alpha channel is copied unchanged, as for [`premult`].
 pub fn unpremult(dst: &mut ImageBuf, src: &ImageBuf, roi: Option<Roi>) -> Result<()> {
     let roi = region_in(roi, dst)?;
     let succeeded = unsafe {

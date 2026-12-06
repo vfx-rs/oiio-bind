@@ -37,6 +37,8 @@
 #include <OpenImageIO/imageio.h>
 #include <OpenImageIO/strutil.h>
 
+#include "ffi_plugin_catalog.h"
+
 #include <string>
 
 namespace oiio::jpeg2000_guard {
@@ -50,6 +52,7 @@ namespace oiio::jpeg2000_guard {
 inline bool
 built_with_openjph()
 {
+    oiio::plugin_catalog::ensure_complete();
     const std::string list = OIIO::get_string_attribute("extension_list");
     for (OIIO::string_view format : OIIO::Strutil::splitsv(list, ";")) {
         if (!OIIO::Strutil::starts_with(format, "jpeg2000:"))

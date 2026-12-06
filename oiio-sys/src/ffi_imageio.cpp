@@ -1,7 +1,9 @@
 #include "ffi_imageio.h"
 #include "ffi_jpeg2000_guard.h"
 #include "ffi_null_query_guard.h"
+#include "ffi_plugin_catalog.h"
 #include "ffi_pixel.h"
+#include "ffi_ripmap_guard.h"
 #include "ffi_version.h"
 #include "oiio-sys/src/imageio.rs.h"
 #include <OpenImageIO/imageio.h>
@@ -701,6 +703,24 @@ imageinput_spec_dimensions(OIIO::ImageInput& imageinput, int32_t subimage,
         imageinput.spec_dimensions(subimage, miplevel));
 }
 
+rust::String
+imageinput_ripmap_refusal(ImageInput& imageinput, int32_t subimage,
+                          int32_t miplevel)
+{
+    // Only OpenEXR is asked for the two descriptions. A reader that does not
+    // override spec_dimensions answers it by seeking (imageinput.cpp:241-254
+    // at v3.2.3.0), which every other format would pay for nothing.
+    if (miplevel <= 0
+        || OIIO::string_view(imageinput.format_name()) != "openexr")
+        return rust::String();
+    const ImageSpec top   = imageinput.spec_dimensions(subimage, 0);
+    const ImageSpec level = imageinput.spec_dimensions(subimage, miplevel);
+    if (!ripmap_guard::misdescribed_level(imageinput.format_name(), miplevel,
+                                          top, level))
+        return rust::String();
+    return rust::String::lossy(ripmap_guard::refusal(miplevel));
+}
+
 std::unique_ptr<ImageInput>
 imageinput_open_with_ioproxy(const rust::Str filename, IOProxy* ioproxy)
 {
@@ -731,11 +751,45 @@ imageinput_seek_subimage(ImageInput& imageinput, int subimage, int miplevel)
     return imageinput.seek_subimage(subimage, miplevel);
 }
 
+// Every flat `ImageInput` read shim below goes through this boundary. Most hand
+// OpenImageIO a buffer the caller sized and validated, but that does not
+// bound what the library allocates on its own behalf: before 3.1.19 and
+// 3.2.2, which reject absurd tile sizes at open (PR #5519), the generic
+// `ImageInput::read_tiles` sizes a scratch buffer from the file's tile
+// header, so a damaged EXR (OpenEXR's `Damaged/openexr_2.5.1_null_deref_error`)
+// throws `std::bad_alloc` out of a plain `read_image`. cxx declares these
+// shims `noexcept`, so that exception was `std::terminate` and a corrupt file
+// aborted the process. The boundary stays on every version, for whatever a
+// reader throws. The failure is recorded on the reader, where the Rust side
+// already looks for the message after a `false`. A copy into an `ImageOutput`
+// reads too, and has its own boundary at `imageoutput_copy_image`.
+template<typename Body>
+static bool
+guard_flat_read(ImageInput& imageinput, const char* what, Body&& body)
+{
+    try {
+        return body();
+    } catch (const std::exception& exception) {
+        const std::string recorded = exception.what();
+        imageinput.errorfmt("{}: {}", what,
+                            recorded.empty()
+                                ? "OpenImageIO raised an exception"
+                                : recorded);
+        return false;
+    } catch (...) {
+        imageinput.errorfmt("{}: OpenImageIO raised an unrecognised exception",
+                            what);
+        return false;
+    }
+}
+
 bool
 imageinput_read_scanline(ImageInput& imageinput, int y, int z, TypeDesc format,
                          rust::Slice<uint8_t> data, int64_t xstride)
 {
-    return imageinput.read_scanline(y, z, format, data.data(), xstride);
+    return guard_flat_read(imageinput, "read scanline", [&] {
+        return imageinput.read_scanline(y, z, format, data.data(), xstride);
+    });
 }
 
 bool
@@ -744,9 +798,11 @@ imageinput_read_scanlines(ImageInput& imageinput, int subimage, int miplevel,
                           TypeDesc format, rust::Slice<uint8_t> data,
                           int64_t xstride, int64_t ystride)
 {
-    return imageinput.read_scanlines(subimage, miplevel, ybegin, yend, z,
-                                     chbegin, chend, format, data.data(),
-                                     xstride, ystride);
+    return guard_flat_read(imageinput, "read scanlines", [&] {
+        return imageinput.read_scanlines(subimage, miplevel, ybegin, yend, z,
+                                         chbegin, chend, format, data.data(),
+                                         xstride, ystride);
+    });
 }
 
 bool
@@ -755,8 +811,10 @@ imageinput_read_image(ImageInput& imageinput, int subimage, int miplevel,
                       rust::Slice<uint8_t> data, int64_t xstride,
                       int64_t ystride, int64_t zstride)
 {
-    return imageinput.read_image(subimage, miplevel, chbegin, chend, format,
-                                 data.data(), xstride, ystride, zstride);
+    return guard_flat_read(imageinput, "read image", [&] {
+        return imageinput.read_image(subimage, miplevel, chbegin, chend, format,
+                                     data.data(), xstride, ystride, zstride);
+    });
 }
 
 bool
@@ -792,9 +850,11 @@ imageinput_read_image_span(ImageInput& imageinput, int subimage, int miplevel,
     // The explicit-stride overload is correct on every version, including
     // those predating the fix, so it stays until the crate's minimum rises
     // above the affected range.
-    return imageinput.read_image(subimage, miplevel, chbegin, chend, format,
-                                 data.data(), layout.x_stride, layout.y_stride,
-                                 layout.z_stride);
+    return guard_flat_read(imageinput, "read image", [&] {
+        return imageinput.read_image(subimage, miplevel, chbegin, chend, format,
+                                     data.data(), layout.x_stride,
+                                     layout.y_stride, layout.z_stride);
+    });
 }
 
 namespace {
@@ -833,9 +893,11 @@ imageinput_read_scanlines_span(ImageInput& imageinput, int subimage,
         return false;
     }
 
-    return imageinput.read_scanlines(subimage, miplevel, ybegin, yend, z,
-                                     chbegin, chend, format, data.data(),
-                                     layout.x_stride, layout.y_stride);
+    return guard_flat_read(imageinput, "read scanlines", [&] {
+        return imageinput.read_scanlines(subimage, miplevel, ybegin, yend, z,
+                                         chbegin, chend, format, data.data(),
+                                         layout.x_stride, layout.y_stride);
+    });
 }
 
 bool
@@ -863,10 +925,12 @@ imageinput_read_tiles_span(ImageInput& imageinput, int subimage, int miplevel,
         return false;
     }
 
-    return imageinput.read_tiles(subimage, miplevel, xbegin, xend, ybegin, yend,
-                                 zbegin, zend, chbegin, chend, format,
-                                 data.data(), layout.x_stride, layout.y_stride,
-                                 layout.z_stride);
+    return guard_flat_read(imageinput, "read tiles", [&] {
+        return imageinput.read_tiles(subimage, miplevel, xbegin, xend, ybegin,
+                                     yend, zbegin, zend, chbegin, chend, format,
+                                     data.data(), layout.x_stride,
+                                     layout.y_stride, layout.z_stride);
+    });
 }
 
 // The three deep read paths below are the one place in this translation unit
@@ -880,10 +944,10 @@ imageinput_read_tiles_span(ImageInput& imageinput, int subimage, int miplevel,
 // That is the same mechanism `imagebuf_new_from_spec_checked` guards in
 // `ffi_imagebuf.cpp`, reached by a different route. cxx wraps these shims
 // `noexcept`, so an escaping exception is `std::terminate`: a malformed or
-// hostile file would abort the process instead of returning an error. Every
-// other read path here hands OpenImageIO a caller-sized buffer and is bounded
-// by it, and the format readers catch their own exceptions, so the boundary
-// belongs here rather than on all sixty-odd shims.
+// hostile file would abort the process instead of returning an error. The
+// flat reads above have the same exposure by a different route and go through
+// `guard_flat_read`; these report into a separate error string because the
+// deep shims hand their message back directly.
 //
 // `catch (...)` is deliberate. OpenEXR raises `Iex::BaseExc`, which derives
 // from `std::exception`, but the readers are reached through a plugin
@@ -953,8 +1017,10 @@ imageinput_read_native_scanline(ImageInput& imageinput, int subimage,
                                 int miplevel, int y, int z,
                                 rust::Slice<uint8_t> data)
 {
-    return imageinput.read_native_scanline(subimage, miplevel, y, z,
-                                           data.data());
+    return guard_flat_read(imageinput, "read native scanline", [&] {
+        return imageinput.read_native_scanline(subimage, miplevel, y, z,
+                                               data.data());
+    });
 }
 
 bool
@@ -963,16 +1029,21 @@ imageinput_read_native_scanlines(ImageInput& imageinput, int subimage,
                                  int chbegin, int chend,
                                  rust::Slice<uint8_t> data)
 {
-    return imageinput.read_native_scanlines(subimage, miplevel, ybegin, yend, z,
-                                            chbegin, chend, data.data());
+    return guard_flat_read(imageinput, "read native scanlines", [&] {
+        return imageinput.read_native_scanlines(subimage, miplevel, ybegin,
+                                                yend, z, chbegin, chend,
+                                                data.data());
+    });
 }
 
 bool
 imageinput_read_native_tile(ImageInput& imageinput, int subimage, int miplevel,
                             int x, int y, int z, rust::Slice<uint8_t> data)
 {
-    return imageinput.read_native_tile(subimage, miplevel, x, y, z,
-                                       data.data());
+    return guard_flat_read(imageinput, "read native tile", [&] {
+        return imageinput.read_native_tile(subimage, miplevel, x, y, z,
+                                           data.data());
+    });
 }
 
 bool
@@ -988,17 +1059,24 @@ imageinput_read_native_tiles(ImageInput& imageinput, int xbegin, int xend,
                                  data.size());
 
     if (dimensions.depth > 1) {
-        return imageinput.read_native_volumetric_tiles(
-            subimage, miplevel, xbegin, xend, ybegin, yend, zbegin, zend,
-            chbegin, chend, c_data);
+        return guard_flat_read(imageinput, "read native volumetric tiles", [&] {
+            return imageinput.read_native_volumetric_tiles(subimage, miplevel,
+                                                           xbegin, xend, ybegin,
+                                                           yend, zbegin, zend,
+                                                           chbegin, chend,
+                                                           c_data);
+        });
     }
 
     if (zbegin != dimensions.z || zend != dimensions.z + 1) {
         return false;
     }
 
-    return imageinput.read_native_tiles(subimage, miplevel, xbegin, xend,
-                                        ybegin, yend, chbegin, chend, c_data);
+    return guard_flat_read(imageinput, "read native tiles", [&] {
+        return imageinput.read_native_tiles(subimage, miplevel, xbegin, xend,
+                                            ybegin, yend, chbegin, chend,
+                                            c_data);
+    });
 }
 
 bool
@@ -1350,8 +1428,11 @@ imageinput_read_native_image_bytes(ImageInput& imageinput, int subimage,
     }
 
     imageinput.geterror(true);
-    if (!imageinput.read_image(subimage, miplevel, 0, -1,
-                               OIIO::TypeDesc::UNKNOWN, data.data())) {
+    const bool read = guard_flat_read(imageinput, "read native image", [&] {
+        return imageinput.read_image(subimage, miplevel, 0, -1,
+                                     OIIO::TypeDesc::UNKNOWN, data.data());
+    });
+    if (!read) {
         std::string message = imageinput.geterror(true);
         if (message.empty())
             message = "OpenImageIO could not read the image";
@@ -1509,8 +1590,8 @@ copy_native_tiles(ImageOutput& out, ImageInput& in)
     return true;
 }
 
-bool
-imageoutput_copy_image(ImageOutput& imageoutput, ImageInput* imageinput)
+static bool
+copy_image_unguarded(ImageOutput& imageoutput, ImageInput* imageinput)
 {
     if (!imageinput)
         return imageoutput.copy_image(imageinput);
@@ -1533,6 +1614,32 @@ imageoutput_copy_image(ImageOutput& imageoutput, ImageInput* imageinput)
         && std::string_view(imageoutput.format_name()) != "openexr")
         return copy_native_tiles(imageoutput, *imageinput);
     return imageoutput.copy_image(imageinput);
+}
+
+// Every path above that copies pixels reads the source image:
+// copy_converted and copy_native_tiles through read_image, the rest through
+// ImageOutput::copy_image. The flat ones reach the same scratch allocation as
+// the reads behind guard_flat_read, and a deep one sizes its samples from the
+// file's header, so a damaged source can throw out of either. The failure is
+// recorded on the writer, where the Rust side looks for the message after a
+// `false`.
+bool
+imageoutput_copy_image(ImageOutput& imageoutput, ImageInput* imageinput)
+{
+    try {
+        return copy_image_unguarded(imageoutput, imageinput);
+    } catch (const std::exception& exception) {
+        const std::string recorded = exception.what();
+        imageoutput.errorfmt("copy image: {}",
+                             recorded.empty()
+                                 ? "OpenImageIO raised an exception"
+                                 : recorded);
+        return false;
+    } catch (...) {
+        imageoutput.errorfmt(
+            "copy image: OpenImageIO raised an unrecognised exception");
+        return false;
+    }
 }
 
 bool
@@ -1698,8 +1805,10 @@ rust::String
 get_string_attribute(const rust::Str name, const rust::Str defaultval)
 {
     std::string c_defaultval(defaultval.data(), defaultval.length());
-    std::string c_value = OIIO::get_string_attribute(
-        std::string_view(name.data(), name.length()), c_defaultval);
+    const std::string_view c_name(name.data(), name.length());
+    if (oiio::plugin_catalog::is_catalogue_list(c_name))
+        oiio::plugin_catalog::ensure_complete();
+    std::string c_value = OIIO::get_string_attribute(c_name, c_defaultval);
     return rust::String::lossy(c_value);
 }
 
@@ -1742,12 +1851,14 @@ get_string_attribute(const rust::Str name, const rust::Str defaultval)
 bool
 is_imageio_format_name(const rust::Str name)
 {
+    oiio::plugin_catalog::ensure_complete();
     return OIIO::is_imageio_format_name(std::string(name));
 }
 
 rust::Vec<ExtensionMapItem>
 get_extension_map()
 {
+    oiio::plugin_catalog::ensure_complete();
     auto map = OIIO::get_extension_map();
     rust::Vec<ExtensionMapItem> result;
 
