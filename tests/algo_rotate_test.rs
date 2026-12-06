@@ -432,3 +432,176 @@ fn st_warp_needs_a_coordinate_map() {
     .unwrap_err();
     println!("missing ST map reported as: {error}");
 }
+
+/// Which quarter-turn family to check, and where each output pixel comes from
+/// in a `width` x `height` source, as an index into its row-major values.
+#[derive(Debug, Clone, Copy)]
+enum Quarter {
+    Rotate90,
+    Rotate270,
+    /// reorient's orientation 5: rotate90 and then flop, a transpose.
+    Transverse5,
+    /// reorient's orientation 7: flop and then rotate90.
+    Transverse7,
+}
+
+impl Quarter {
+    fn source_index(self, width: usize, height: usize, x: usize, y: usize) -> usize {
+        match self {
+            Quarter::Rotate90 => (height - 1 - x) * width + y,
+            Quarter::Rotate270 => x * width + (width - 1 - y),
+            Quarter::Transverse5 => x * width + y,
+            Quarter::Transverse7 => (height - 1 - x) * width + (width - 1 - y),
+        }
+    }
+
+    fn orientation(self) -> u32 {
+        match self {
+            Quarter::Rotate90 => 6,
+            Quarter::Rotate270 => 8,
+            Quarter::Transverse5 => 5,
+            Quarter::Transverse7 => 7,
+        }
+    }
+}
+
+/// A 3x2 source holding 1..=6 whose display window and pixels both sit at
+/// `origin`.
+fn placed_source(origin: [i32; 2]) -> ImageBuf {
+    let spec = ImageSpec::new(3, 2, 1, PixelFormat::F32)
+        .unwrap()
+        .with_origin([origin[0], origin[1], 0])
+        .with_full_window([origin[0], origin[1], 0], [3, 2, 1])
+        .unwrap();
+    let mut source = ImageBuf::new(&spec).unwrap();
+    source
+        .set_pixels(
+            spec.data_window().unwrap(),
+            &[1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0],
+        )
+        .unwrap();
+    source
+}
+
+/// A quarter turn of a 3x2 source keeps the display window's origin, swaps
+/// its size, fills it, and puts each pixel where `quarter` says.
+fn assert_turned(result: &ImageBuf, origin: [i32; 2], quarter: Quarter, case: &str) {
+    let spec = result.spec().unwrap();
+    assert_eq!(spec.full_origin(), [origin[0], origin[1], 0], "{case}");
+    assert_eq!(spec.full_dimensions(), [2, 3, 1], "{case}");
+    let data = spec.data_window().unwrap();
+    assert_eq!(
+        (data.x(), data.y()),
+        (origin[0]..origin[0] + 2, origin[1]..origin[1] + 3),
+        "{case}: the pixels are not where the display window is"
+    );
+    let source = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let want: Vec<f32> = (0..3)
+        .flat_map(|y| (0..2).map(move |x| source[quarter.source_index(3, 2, x, y)]))
+        .collect();
+    assert_eq!(all_values(result), want, "{case}");
+}
+
+/// rotate90 and rotate270 map pixels as though the display window started at
+/// (0,0): the kernel reads `src(d.y, full.xend - 1 - d.x)` and places the
+/// result's pixels from `full.yend - roi.yend`, with the display window's
+/// origin left out of both (imagebufalgo_orient.cpp:153 and :184 at
+/// v3.2.3.0, :267 and :298 for rotate270). Anywhere else the result is black,
+/// or right but outside its own display window. reorient reaches the same
+/// code for orientations 5 to 8.
+#[test]
+fn a_quarter_turn_off_the_origin_is_refused_or_right() {
+    for origin in [[5, 0], [3, 3], [-2, 4], [0, 0]] {
+        let source = placed_source(origin);
+        for (quarter, outcome) in [
+            (Quarter::Rotate90, {
+                let mut result = ImageBuf::empty().unwrap();
+                algo::rotate_90(&mut result, &source, None).map(|()| result)
+            }),
+            (Quarter::Rotate270, {
+                let mut result = ImageBuf::empty().unwrap();
+                algo::rotate_270(&mut result, &source, None).map(|()| result)
+            }),
+        ] {
+            let case = format!("{quarter:?} at {origin:?}");
+            match outcome {
+                Ok(result) => assert_turned(&result, origin, quarter, &case),
+                Err(error) => {
+                    assert_ne!(origin, [0, 0], "{case}: {error}");
+                    assert!(error.to_string().contains("display window"), "{error}");
+                }
+            }
+        }
+        for quarter in [
+            Quarter::Rotate90,
+            Quarter::Rotate270,
+            Quarter::Transverse5,
+            Quarter::Transverse7,
+        ] {
+            let mut tagged = source.clone();
+            tagged.set_orientation(quarter.orientation()).unwrap();
+            let mut result = ImageBuf::empty().unwrap();
+            let case = format!("reorient {} at {origin:?}", quarter.orientation());
+            match algo::reorient(&mut result, &tagged) {
+                Ok(()) => assert_turned(&result, origin, quarter, &case),
+                Err(error) => assert_ne!(origin, [0, 0], "{case}: {error}"),
+            }
+        }
+    }
+}
+
+/// The kernels read the destination's display window, not the one they would
+/// have given it, and upstream installs the rotated window only on a
+/// destination it allocates. A pre-allocated destination whose window ends
+/// somewhere else is filled from the wrong source pixels.
+#[test]
+fn a_quarter_turn_into_a_disagreeing_destination_is_refused_or_right() {
+    let source = placed_source([0, 0]);
+    let into = |full_origin: [i32; 3], full: [u32; 3]| {
+        let spec = ImageSpec::new(2, 3, 1, PixelFormat::F32)
+            .unwrap()
+            .with_full_window(full_origin, full)
+            .unwrap();
+        ImageBuf::new(&spec).unwrap()
+    };
+    let check = |result: &ImageBuf, quarter: Quarter, case: &str| {
+        let source = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let want: Vec<f32> = (0..3)
+            .flat_map(|y| (0..2).map(move |x| source[quarter.source_index(3, 2, x, y)]))
+            .collect();
+        assert_eq!(all_values(result), want, "{case}");
+    };
+
+    // rotate90 reads the window's right edge, rotate270 its bottom edge.
+    for (quarter, full_origin, full, refusable) in [
+        (Quarter::Rotate90, [1, 0, 0], [2, 3, 1], true),
+        (Quarter::Rotate90, [-1, 0, 0], [3, 3, 1], false),
+        (Quarter::Rotate90, [0, 0, 0], [2, 3, 1], false),
+        (Quarter::Rotate270, [0, 1, 0], [2, 3, 1], true),
+        (Quarter::Rotate270, [0, -2, 0], [2, 5, 1], false),
+        (Quarter::Rotate270, [0, 0, 0], [2, 3, 1], false),
+    ] {
+        let mut result = into(full_origin, full);
+        let outcome = match quarter {
+            Quarter::Rotate90 => algo::rotate_90(&mut result, &source, None),
+            _ => algo::rotate_270(&mut result, &source, None),
+        };
+        let case = format!("{quarter:?} into a window at {full_origin:?} of {full:?}");
+        match outcome {
+            Ok(()) => check(&result, quarter, &case),
+            Err(error) => {
+                assert!(refusable, "{case}: {error}");
+                println!("{case}: {error}");
+            }
+        }
+
+        let mut tagged = source.clone();
+        tagged.set_orientation(quarter.orientation()).unwrap();
+        let mut result = into(full_origin, full);
+        let case = format!("reorient {case}");
+        match algo::reorient(&mut result, &tagged) {
+            Ok(()) => check(&result, quarter, &case),
+            Err(error) => assert!(refusable, "{case}: {error}"),
+        }
+    }
+}

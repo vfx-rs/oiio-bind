@@ -88,7 +88,9 @@ fn region_in(roi: Option<Roi>, dst: &ImageBuf) -> Result<sys::imageio::ROI> {
             }
         } else if channels.start != 0 {
             return Err(Error::InvalidRoi(format!(
-                "the region starts at channel {}; a destination that is not                  allocated yet is built from the region itself, so the region                  must begin at channel zero",
+                "the region starts at channel {}; a destination that is not \
+                 allocated yet is built from the region itself, so the region \
+                 must begin at channel zero",
                 channels.start
             )));
         }
@@ -743,7 +745,9 @@ pub fn make_kernel(name: &str, width: f32, height: f32, normalize: bool) -> Resu
 ///
 /// The kernel's own origin is the filter's centre, so use [`make_kernel`],
 /// which centres it. An empty kernel is refused: OpenImageIO would divide by
-/// its zero sum and fill the result with `NaN` while reporting success.
+/// its zero sum and fill the result with `NaN` while reporting success. With
+/// `normalize`, a kernel whose taps sum to zero or past the range of `f32` is
+/// refused too.
 pub fn convolve(
     dst: &mut ImageBuf,
     src: &ImageBuf,
@@ -789,6 +793,9 @@ pub fn laplacian(dst: &mut ImageBuf, src: &ImageBuf, roi: Option<Roi>) -> Result
 /// source. OpenImageIO reads the source through an iterator of the
 /// *destination's* type without converting, so a mismatch would misread the
 /// source and, for a wider destination type, read past its end.
+///
+/// A `"median"` width must be above 1, and a `"binomial"` width at most 127,
+/// whose taps still sum within the range of `f32`.
 pub fn unsharp_mask(
     dst: &mut ImageBuf,
     src: &ImageBuf,
@@ -821,7 +828,8 @@ pub fn unsharp_mask(
 ///
 /// The window must be at least two across. OpenImageIO accepts one and returns
 /// the image translated by a pixel rather than unchanged, so that is refused
-/// here.
+/// here. OpenImageIO keeps the window on a thread's stack, so a window of more
+/// than 65536 values across all channels is refused too.
 pub fn median_filter(
     dst: &mut ImageBuf,
     src: &ImageBuf,
@@ -1406,8 +1414,11 @@ pub fn nonzero_region(src: &ImageBuf, roi: Option<Roi>) -> Result<Option<Roi>> {
 /// `extra_info` is mixed into the digest, so a caller can bind it to something
 /// beyond the pixels.
 ///
-/// A region narrower than the image gives an answer that depends on how the
-/// buffer was loaded, so prefer a full-width region or none at all.
+/// A region hashes the rectangle it names, the same digest [`cut`] and a
+/// whole-image hash would give. It must name every channel: OpenImageIO
+/// hashes whole pixels, so a region of only some channels is refused. Copy
+/// those channels into an image of their own with [`channels`] and hash that
+/// instead.
 pub fn pixel_hash_sha1(src: &ImageBuf, extra_info: &str, roi: Option<Roi>) -> Result<String> {
     let roi = region_in(roi, src)?;
     let mut message = String::new();
@@ -1430,10 +1441,13 @@ pub fn pixel_hash_sha1(src: &ImageBuf, extra_info: &str, roi: Option<Roi>) -> Re
 ///
 /// The region selects part of the **source**, not of the destination; the
 /// module documentation lists the seven operations that do, `flip`, `flop` and
-/// `transpose` among them. Prefer an empty destination: OpenImageIO installs the rotated
-/// display window only when it allocates one itself, and reads a pre-allocated
-/// destination's display window while writing, so one that disagrees with the
-/// source's yields silently offset pixels.
+/// `transpose` among them.
+///
+/// Prefer an empty destination. OpenImageIO installs the rotated display
+/// window only when it allocates the destination itself, and maps pixels from
+/// a pre-allocated destination's display window, so a destination whose window
+/// disagrees with the turned source's on the edge the turn reads is refused. A
+/// source whose display window does not start at 0,0 is refused too.
 pub fn rotate_90(dst: &mut ImageBuf, src: &ImageBuf, src_roi: Option<Roi>) -> Result<()> {
     let roi = region(src_roi);
     let succeeded = unsafe {
@@ -1467,7 +1481,11 @@ pub fn rotate_270(dst: &mut ImageBuf, src: &ImageBuf, src_roi: Option<Roi>) -> R
 /// This is the operation for a photograph a camera stored sideways with a tag
 /// saying so. It has no region: it always works on the whole image.
 ///
-/// An `Orientation` outside the eight EXIF values is an error.
+/// An `Orientation` outside the eight EXIF values is an error. Orientations 5
+/// to 8 turn the image a quarter, so like [`rotate_90`] they refuse a source
+/// whose display window does not start at 0,0, and a pre-allocated destination
+/// whose display window disagrees with the result's on the edge the last step
+/// reads.
 pub fn reorient(dst: &mut ImageBuf, src: &ImageBuf) -> Result<()> {
     let succeeded = unsafe {
         sys::imagebufalgo::imagebufalgo_reorient(dst.inner_mut(), src.inner(), ALL_THREADS)

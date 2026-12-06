@@ -271,3 +271,13 @@ fn a_region_outside_the_image_produces_an_empty_result() {
         );
     }
 }
+
+#[test]
+fn a_region_above_channel_zero_on_an_empty_destination_is_explained_in_one_sentence() {
+    let mut dst = ImageBuf::empty().unwrap();
+    let roi = Roi::new(0..2, 0..2, 0..1, 1..3).unwrap();
+    let error = algo::zero(&mut dst, Some(roi)).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("channel zero"), "{message}");
+    assert!(!message.contains("  "), "a run of spaces in: {message:?}");
+}

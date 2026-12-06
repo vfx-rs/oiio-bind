@@ -38,6 +38,33 @@ supported library, so the refusal guarded nothing.
 - An environment lookup on a readable UDIM set is refused, because the
   environment path does not resolve tiles.
 
+### Operations that returned a wrong answer or crashed
+
+Each now returns an error, or is repaired so it returns the documented
+result, and each has a test.
+
+- `fft` transforms the region it is given wherever it starts, and a region
+  the caller names is no longer refused for the distance between the source's
+  two windows. `ifft` transforms a region inside its source rather than the
+  source's top-left corner, and refuses a region reaching outside it, which
+  aborted the process on 3.2 and read past the source on 3.1.
+- `rotate_90`, `rotate_270` and the transposing `reorient` orientations refuse
+  a source whose display window is not at the origin, and a destination whose
+  window disagrees on the edge they read. `reorient` 5 and 7 are correct on
+  3.1 as well.
+- `unsharp_mask` refuses a median width of one or less and a binomial width
+  above 127, and the median filters refuse a window too large for a thread's
+  stack.
+- A binomial kernel whose taps overflow is refused, and so is a normalised
+  `convolve` whose kernel sums to zero or overflows.
+- `over` of two float RGBA sources into an allocated destination of another
+  pixel type writes the composite instead of writing past the destination's
+  rows.
+- `pixel_hash_sha1` of a region narrower than the image hashes that region,
+  and a region naming only some channels is refused.
+- `channel_sum`, `minchan` and `maxchan` into a smaller destination write only
+  its own pixels, and now succeed where they used to be refused.
+
 ## 0.3.2 — 2026-11-06
 
 `oiio` moves to 0.3.2 and `oiio-sys` to 0.4.1. Both are patches: no signature

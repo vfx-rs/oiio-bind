@@ -874,7 +874,10 @@ fn a_deep_channel_name_that_is_not_utf8_is_read_lossily_not_fatally() {
 /// into however few the destination had, scale read the wide operand out to
 /// the destination's channel count, and the channel reductions marched the
 /// whole source region across a smaller destination — every out-of-window
-/// position landing parallel writes on the shared blackpixel scratch.
+/// position landing parallel writes on the shared blackpixel scratch. The
+/// reductions now walk only the destination's window, the way every other
+/// operation does, so the smaller destination gets its own pixels and its
+/// outside stays black.
 #[test]
 fn preallocated_destinations_cannot_be_walked_past() {
     let src3 = flat(8, 8, 3);
@@ -886,9 +889,22 @@ fn preallocated_destinations_cannot_be_walked_past() {
     let mut wide = ImageBuf::new(&ImageSpec::new(8, 8, 5, PixelFormat::F32).unwrap()).unwrap();
     assert!(algo::scale(&mut wide, &src3, &mask, None).is_err());
 
-    let big = flat(64, 64, 4);
+    let mut big = flat(64, 64, 4);
+    algo::fill(&mut big, &[0.25, 0.5, 0.75, 1.0], None).unwrap();
     let mut tiny = ImageBuf::new(&ImageSpec::new(2, 2, 1, PixelFormat::F32).unwrap()).unwrap();
-    assert!(algo::maxchan(&mut tiny, &big, None).is_err());
+    algo::maxchan(&mut tiny, &big, None).unwrap();
+    let mut inside = [0.0_f32];
+    tiny.pixel_at_into(1, 1, oiio::Wrap::Black, &mut inside)
+        .unwrap();
+    assert_eq!(inside, [1.0]);
+    let mut outside = [1.0_f32];
+    tiny.pixel_at_into(5, 5, oiio::Wrap::Black, &mut outside)
+        .unwrap();
+    assert_eq!(
+        outside,
+        [0.0],
+        "the walk past the window reached the black pixel"
+    );
 
     // Matching shapes still work.
     let mut matched = ImageBuf::new(&ImageSpec::new(8, 8, 3, PixelFormat::F32).unwrap()).unwrap();

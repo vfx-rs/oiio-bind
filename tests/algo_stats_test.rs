@@ -392,3 +392,92 @@ fn compare_yee_refuses_volumetric_images() {
         "unexpected error: {error}"
     );
 }
+
+/// One-channel float image of the given size holding `values` row by row.
+fn ramp_image(width: u32, height: u32, values: &[f32]) -> ImageBuf {
+    let spec = ImageSpec::new(width, height, 1, PixelFormat::F32).unwrap();
+    let mut image = ImageBuf::new(&spec).unwrap();
+    image
+        .set_pixels(spec.data_window().unwrap(), values)
+        .unwrap();
+    image
+}
+
+/// With no block size, OpenImageIO hashes an in-memory buffer as one byte run
+/// starting at the region's first pixel and `width * rows` pixels long, so a
+/// region narrower than the image takes in the pixels between its right edge
+/// and the next row's left edge and misses as many at its far end. The digest
+/// of a region must be the digest of that rectangle: the one `cut` and then a
+/// whole-image hash gives.
+#[test]
+fn pixel_hash_of_a_narrow_region_depends_only_on_that_region() {
+    let values: Vec<f32> = (0..32).map(|v| v as f32).collect();
+    let image = ramp_image(8, 4, &values);
+    let right = Roi::new(4..8, 0..4, 0..1, 0..1).unwrap();
+
+    let digest = algo::pixel_hash_sha1(&image, "", Some(right)).unwrap();
+    let mut rectangle = ImageBuf::empty().unwrap();
+    algo::cut(&mut rectangle, &image, Some(right)).unwrap();
+    assert_eq!(
+        digest,
+        algo::pixel_hash_sha1(&rectangle, "", None).unwrap(),
+        "the region's digest is the digest of the rectangle it names"
+    );
+    assert_eq!(
+        algo::pixel_hash_sha1(&image, "more", Some(right)).unwrap(),
+        algo::pixel_hash_sha1(&rectangle, "more", None).unwrap(),
+        "and extra information is mixed in the same way"
+    );
+
+    // A pixel outside the region does not move the digest; one inside does.
+    let mut outside = values.clone();
+    outside[8] = 100.0; // pixel 0,1
+    assert_eq!(
+        algo::pixel_hash_sha1(&ramp_image(8, 4, &outside), "", Some(right)).unwrap(),
+        digest,
+        "a pixel outside the region changed the digest"
+    );
+    let mut inside = values.clone();
+    inside[31] = 100.0; // pixel 7,3
+    assert_ne!(
+        algo::pixel_hash_sha1(&ramp_image(8, 4, &inside), "", Some(right)).unwrap(),
+        digest,
+        "a pixel inside the region did not change the digest"
+    );
+
+    // Full-width regions and single rows were always right and keep the
+    // digest they had.
+    let lower = Roi::new(0..8, 2..4, 0..1, 0..1).unwrap();
+    let mut cut_lower = ImageBuf::empty().unwrap();
+    algo::cut(&mut cut_lower, &image, Some(lower)).unwrap();
+    assert_eq!(
+        algo::pixel_hash_sha1(&image, "", Some(lower)).unwrap(),
+        algo::pixel_hash_sha1(&cut_lower, "", None).unwrap()
+    );
+}
+
+/// Neither of OpenImageIO's paths honours a channel range: both hash every
+/// channel. A region naming only some channels is refused rather than
+/// answered with a digest of channels the caller left out.
+#[test]
+fn pixel_hash_refuses_a_region_of_only_some_channels() {
+    let image = flat(4, 4, &[0.25, 0.5]);
+    let second = Roi::new(0..4, 0..4, 0..1, 1..2).unwrap();
+    let error = algo::pixel_hash_sha1(&image, "", Some(second)).unwrap_err();
+    println!("channel subset refused as: {error}");
+    let first = Roi::new(0..4, 0..4, 0..1, 0..1).unwrap();
+    assert!(algo::pixel_hash_sha1(&image, "", Some(first)).is_err());
+
+    // Naming every channel, or more than there are, is the whole pixel.
+    let every = Roi::new(0..4, 0..4, 0..1, 0..2).unwrap();
+    let beyond = Roi::new(0..4, 0..4, 0..1, 0..9).unwrap();
+    let whole = algo::pixel_hash_sha1(&image, "", None).unwrap();
+    assert_eq!(
+        algo::pixel_hash_sha1(&image, "", Some(every)).unwrap(),
+        whole
+    );
+    assert_eq!(
+        algo::pixel_hash_sha1(&image, "", Some(beyond)).unwrap(),
+        whole
+    );
+}

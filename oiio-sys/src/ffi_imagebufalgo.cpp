@@ -6,6 +6,7 @@
 #include <OpenImageIO/paramlist.h>
 
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 #include <string>
 
@@ -645,16 +646,62 @@ imagebufalgo_pixel_hash_sha1(const ImageBuf& src, const rust::Str extrainfo,
         return rust::String();
     }
 
+    // Neither of OpenImageIO's paths honours the region's channel range.
+    // simplePixelHashSHA1 sizes a row from pixel_bytes(), which counts every
+    // channel (imagebufalgo_compare.cpp:834 at v3.2.3.0), and the file-backed
+    // path asks get_pixels for an ROI built with the default channel range,
+    // which is every channel too (:851). A region naming only some channels
+    // would be answered with a digest of the ones the caller left out.
+    if (hashed.chbegin != 0 || hashed.chend != src.nchannels()) {
+        error = rust::String::lossy(OIIO::Strutil::fmt::format(
+            "pixel_hash_sha1: the region names channels {}..{} of {}, and "
+            "OpenImageIO hashes every channel of each pixel; copy the channels "
+            "wanted into an image of their own with channels() and hash that",
+            hashed.chbegin, hashed.chend, src.nchannels()));
+        return rust::String();
+    }
+
+    // For pixels in memory, simplePixelHashSHA1 appends one run of
+    // width * rows pixels starting at the region's first pixel
+    // (imagebufalgo_compare.cpp:848-849). That run is the rectangle only when
+    // the region spans whole rows: a narrower one takes in the pixels between
+    // its right edge and the next row's left edge and stops short of its own
+    // last row. A file-backed buffer is read through get_pixels over the
+    // rectangle instead (:851-853), so the same pixels gave two digests. Copy
+    // the rectangle into a buffer of its own, in the source's format, and hash
+    // all of it: its rows are contiguous, so the run is exactly the
+    // rectangle's bytes and the digest is the one the file-backed path gives.
+    // A full-width region, or one row per slice, was already hashed right and
+    // keeps its digest.
+    const bool narrower_than_rows = (hashed.xbegin != src.xbegin()
+                                     || hashed.xend != src.xend())
+                                    && hashed.height() > 1;
+    ImageBuf rectangle;
+    const ImageBuf* hashing = &src;
+    ROI hashing_roi         = hashed;
+    if (src.localpixels() && narrower_than_rows) {
+        if (!OIIO::ImageBufAlgo::copy(rectangle, src, src.spec().format,
+                                      hashed, nthreads)) {
+            std::string message = rectangle.geterror(true);
+            if (message.empty())
+                message = "copying the region out failed with no reason";
+            error = rust::String::lossy("pixel_hash_sha1: " + message);
+            return rust::String();
+        }
+        hashing     = &rectangle;
+        hashing_roi = rectangle.roi();
+    }
+
     src.geterror(true);
     // Block size fixed at 0: any other value changes the digest for identical
     // pixels, and combined with a region that does not start at the image's
     // first row it indexes past the end of the block-results vector.
     const std::string digest
-        = OIIO::ImageBufAlgo::computePixelHashSHA1(src,
+        = OIIO::ImageBufAlgo::computePixelHashSHA1(*hashing,
                                                    to_string_view(extrainfo),
-                                                   hashed, 0, nthreads);
+                                                   hashing_roi, 0, nthreads);
     if (digest.empty()) {
-        std::string message = src.geterror(true);
+        std::string message = hashing->geterror(true);
         if (message.empty())
             message = "OpenImageIO produced no digest and no reason";
         error = rust::String::lossy(message);
@@ -1056,6 +1103,52 @@ imagebufalgo_over(ImageBuf& dst, const ImageBuf& a, const ImageBuf& b,
     if (refuse_distant_pair(dst, a, b, "over")
         || refuse_deep_mismatch(dst, a, b, "over"))
         return false;
+
+    // over has a fast path for float RGBA (imagebufalgo_pixelmath.cpp:2191-2201
+    // at v3.2.3.0) whose test looks only at A, B and the region: both local,
+    // float, four channels, alpha at 3, no z channel, and covering the region
+    // with channels [0,4). over_impl_rgbafloat then stores sixteen bytes per
+    // pixel through (float*)R.pixeladdr (:2163) whatever the destination's own
+    // format is. IBAprep accepts an allocated four-channel destination with
+    // an alpha channel in any format, so a uint8 destination is written four
+    // times wider than its rows and the last rows run past its allocation;
+    // half and uint16 run twice as wide. A destination IBAprep allocates is
+    // float whenever both sources are, so only an allocated one is at risk.
+    //
+    // The test below repeats that one, with the region IBAprep would derive
+    // for an allocated destination, plus a destination that is not float.
+    // When it holds, composite into a float buffer of the region's own, where
+    // the fast path is what it was written for, and copy that into the
+    // destination: the copy converts to the destination's format exactly as
+    // the general path's iterators would have. An empty region is left to
+    // OpenImageIO, which composites nothing and returns true; repairing it
+    // would hand an inverted region to a fresh destination.
+    if (dst.initialized() && !dst.deep() && dst.nchannels() == 4
+        && dst.spec().alpha_channel >= 0 && dst.spec().format != OIIO::TypeFloat
+        && a.localpixels() && b.localpixels()
+        && a.spec().format == OIIO::TypeFloat
+        && b.spec().format == OIIO::TypeFloat && a.nchannels() == 4
+        && b.nchannels() == 4 && a.spec().alpha_channel == 3
+        && b.spec().alpha_channel == 3 && a.spec().z_channel < 0
+        && b.spec().z_channel < 0) {
+        ROI region = roi.defined() ? OIIO::roi_intersection(roi, dst.roi())
+                                   : dst.roi();
+        region.chend   = std::max(std::min(region.chend, 4), 0);
+        region.chbegin = std::min(region.chbegin, region.chend);
+        const bool empty = region.xend <= region.xbegin
+                           || region.yend <= region.ybegin
+                           || region.zend <= region.zbegin;
+        if (!empty && a.roi().contains(region) && b.roi().contains(region)
+            && region.chbegin == 0 && region.chend == 4) {
+            ImageBuf composite;
+            if (!OIIO::ImageBufAlgo::over(composite, a, b, region, nthreads)) {
+                dst.errorfmt("over: {}", composite.geterror(true));
+                return false;
+            }
+            return OIIO::ImageBufAlgo::copy(dst, composite, OIIO::TypeUnknown,
+                                            region, nthreads);
+        }
+    }
     return OIIO::ImageBufAlgo::over(dst, a, b, roi, nthreads);
 }
 
@@ -1256,24 +1349,47 @@ refuse_bad_chan_reduce(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
                      operation, dst.nchannels());
         return true;
     }
-    // The spatial half of the same hazard: upstream clamps only its private
-    // copy of the region against the destination and hands the kernel the
-    // ORIGINAL one, so every position outside a smaller destination's window
-    // lands the write iterator on the buffer's shared blackpixel scratch —
-    // concurrent unsynchronized writes from the thread pool. The walked
-    // region must lie inside the destination's window.
-    if (dst.initialized() && !dst.deep()) {
-        const OIIO::ROI walked = roi.defined() ? roi : src.roi();
-        const OIIO::ROI window = dst.roi();
-        if (walked.xbegin < window.xbegin || walked.xend > window.xend
-            || walked.ybegin < window.ybegin || walked.yend > window.yend) {
-            dst.errorfmt(
-                "{}: the region to reduce does not fit the allocated "
-                "destination's data window; use an empty destination",
-                operation);
-            return true;
-        }
+    return false;
+}
+
+// channel_sum, minchan and maxchan each default the region to the source's,
+// then hand IBAprep only a copy of it to clamp against the destination and
+// walk the ORIGINAL (imagebufalgo_pixelmath.cpp:529-543,
+// imagebufalgo_minmaxchan.cpp:47-58 and :99-110 at v3.2.3.0). Every position
+// outside an allocated destination's window, in x, y or z, puts the write
+// iterator on the buffer's shared black pixel (imagebuf.cpp:3681-3682), so
+// each later read outside the window returns the last value written there
+// instead of black, and the pool's threads write that one pixel concurrently.
+//
+// Every other operation has IBAprep clip the region to an allocated
+// destination; these mean to, and the in-window results are the same either
+// way. So clip it here, in all three axes, and keep the channel range the
+// kernel reads from the source. A region that leaves nothing of the
+// destination is refused: there is no pixel to write.
+static bool
+clip_reduction_to_destination(ImageBuf& dst, const ImageBuf& src, ROI& roi,
+                              const char* operation)
+{
+    if (!dst.initialized() || dst.deep())
+        return false;
+    ROI walked       = roi.defined() ? roi : src.roi();
+    const ROI window = dst.roi();
+    walked.xbegin    = std::max(walked.xbegin, window.xbegin);
+    walked.xend      = std::min(walked.xend, window.xend);
+    walked.ybegin    = std::max(walked.ybegin, window.ybegin);
+    walked.yend      = std::min(walked.yend, window.yend);
+    walked.zbegin    = std::max(walked.zbegin, window.zbegin);
+    walked.zend      = std::min(walked.zend, window.zend);
+    if (walked.xend <= walked.xbegin || walked.yend <= walked.ybegin
+        || walked.zend <= walked.zbegin) {
+        dst.errorfmt("{}: the region does not overlap the allocated "
+                     "destination, whose pixels span {},{},{} to {},{},{}; "
+                     "use an empty destination, or one that covers the source",
+                     operation, window.xbegin, window.ybegin, window.zbegin,
+                     window.xend, window.yend, window.zend);
+        return true;
     }
+    roi = walked;
     return false;
 }
 
@@ -1281,18 +1397,22 @@ bool
 imagebufalgo_maxchan(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
                      int nthreads)
 {
-    if (refuse_bad_chan_reduce(dst, src, roi, "maxchan"))
+    ROI walked = roi;
+    if (refuse_bad_chan_reduce(dst, src, roi, "maxchan")
+        || clip_reduction_to_destination(dst, src, walked, "maxchan"))
         return false;
-    return OIIO::ImageBufAlgo::maxchan(dst, src, roi, nthreads);
+    return OIIO::ImageBufAlgo::maxchan(dst, src, walked, nthreads);
 }
 
 bool
 imagebufalgo_minchan(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
                      int nthreads)
 {
-    if (refuse_bad_chan_reduce(dst, src, roi, "minchan"))
+    ROI walked = roi;
+    if (refuse_bad_chan_reduce(dst, src, roi, "minchan")
+        || clip_reduction_to_destination(dst, src, walked, "minchan"))
         return false;
-    return OIIO::ImageBufAlgo::minchan(dst, src, roi, nthreads);
+    return OIIO::ImageBufAlgo::minchan(dst, src, walked, nthreads);
 }
 
 bool
@@ -1565,7 +1685,10 @@ imagebufalgo_channel_sum(ImageBuf& dst, const ImageBuf& src,
                      dst.nchannels());
         return false;
     }
-    return OIIO::ImageBufAlgo::channel_sum(dst, src, to_cspan(weights), roi,
+    ROI walked = roi;
+    if (clip_reduction_to_destination(dst, src, walked, "channel_sum"))
+        return false;
+    return OIIO::ImageBufAlgo::channel_sum(dst, src, to_cspan(weights), walked,
                                            nthreads);
 }
 
@@ -2045,11 +2168,73 @@ refuse_unsafe_binomial_kernel(ImageBuf& dst, const rust::Str name, float width,
     return true;
 }
 
+// The binomial taps, their products and the normalising sum are all float
+// (imagebufalgo.cpp:921-927, :977-984 and :999-1005 at v3.2.3.0). The taps of
+// an n by m binomial sum to 2^(n+m-2). Past 2^128 the float sum overflows,
+// and normalising divides by infinity and returns zeros, or NaN where a tap
+// overflowed too; at exactly 2^128 it depends on the order of the additions.
+// A single axis of 133 taps or more has an infinite centre tap, C(132,66)
+// being past FLT_MAX, normalised or not. Nothing reports any of it.
+//
+// So each extent is bounded before the call, which on 3.1 also bounds the
+// OIIO_ALLOCA(float, width) its binomial branch makes on the caller's stack
+// (imagebufalgo.cpp:906 at v3.1.12.0), and the kernel is checked after it: no
+// tap may be non-finite, and a normalised one must sum to one. Checking the
+// result rather than bounding the exponent settles the 2^128 cases as the
+// library computed them, and leaves every finite unnormalised kernel alone.
+constexpr float kLargestFiniteBinomialExtent = 131.0f;
+
+static bool
+refuse_overflowing_binomial_extent(ImageBuf& dst, const rust::Str name,
+                                   float width, float height)
+{
+    // The positive comparison also refuses NaN, which upstream would turn
+    // into an int without a defined result.
+    if (!is_binomial(name)
+        || (width <= kLargestFiniteBinomialExtent
+            && height <= kLargestFiniteBinomialExtent))
+        return false;
+    dst.errorfmt(
+        "make_kernel: a binomial kernel of {} by {} has more than {} taps "
+        "on an axis, and its centre tap is beyond the range of float, so "
+        "OpenImageIO would return infinities or NaN. Use {} or less, or a "
+        "gaussian kernel for a wider blur",
+        width, height, int(kLargestFiniteBinomialExtent),
+        int(kLargestFiniteBinomialExtent));
+    return true;
+}
+
+static bool
+refuse_overflowed_binomial_kernel(ImageBuf& dst, const rust::Str name,
+                                  float width, float height, bool normalize)
+{
+    if (!is_binomial(name))
+        return false;
+    bool finite = true;
+    double sum  = 0.0;
+    for (ImageBuf::ConstIterator<float> tap(dst); !tap.done(); ++tap) {
+        finite = finite && std::isfinite(tap[0]);
+        sum += tap[0];
+    }
+    if (finite && (!normalize || (sum >= 0.5 && sum <= 2.0)))
+        return false;
+    dst.clear();
+    dst.errorfmt(
+        "make_kernel: a binomial kernel of {} by {} has taps, or a tap sum, "
+        "beyond the range of float, which OpenImageIO computes them in, so it "
+        "{}. Use smaller extents, or a gaussian kernel for a wider blur",
+        width, height,
+        finite ? "normalises the kernel to zeros"
+               : "returns infinite or NaN taps");
+    return true;
+}
+
 bool
 imagebufalgo_make_kernel(ImageBuf& dst, const rust::Str name, float width,
                          float height, float depth, bool normalize)
 {
-    if (refuse_unsafe_binomial_kernel(dst, name, width, height))
+    if (refuse_unsafe_binomial_kernel(dst, name, width, height)
+        || refuse_overflowing_binomial_extent(dst, name, width, height))
         return false;
 
     dst = OIIO::ImageBufAlgo::make_kernel(to_string_view(name), width, height,
@@ -2057,7 +2242,10 @@ imagebufalgo_make_kernel(ImageBuf& dst, const rust::Str name, float width,
     // An unrecognised filter name still yields a box kernel, with the
     // complaint left on the buffer. Convolving with a silent substitute would
     // be worse than reporting it.
-    return !dst.has_error();
+    if (dst.has_error())
+        return false;
+    return !refuse_overflowed_binomial_kernel(dst, name, width, height,
+                                              normalize);
 }
 
 bool
@@ -2077,6 +2265,26 @@ imagebufalgo_convolve(ImageBuf& dst, const ImageBuf& src,
     // The kernel is a third image, so IBAprep never sees it.
     if (refuse_deep(dst, kernel, "convolve", "kernel"))
         return false;
+    if (normalize) {
+        // convolve_ normalises by 1/sum, summing channel 0 of every kernel
+        // pixel in float in this order (imagebufalgo.cpp:850-856 at
+        // v3.2.3.0). A sum of zero makes every pixel infinite or NaN, and a
+        // sum past FLT_MAX makes every pixel zero, both under a success. The
+        // same sum, in the same order, says which it would be.
+        float sum = 0.0f;
+        for (ImageBuf::ConstIterator<float> tap(kernel); !tap.done(); ++tap)
+            sum += tap[0];
+        const float scale = 1.0f / sum;
+        if (!std::isfinite(scale) || scale == 0.0f) {
+            dst.errorfmt(
+                "convolve: the kernel's taps sum to {} in float, which "
+                "normalising cannot divide by; OpenImageIO would return {}. "
+                "Convolve without normalising, or with a kernel whose taps "
+                "sum to a finite value other than zero",
+                sum, scale == 0.0f ? "zeros" : "infinities or NaN");
+            return false;
+        }
+    }
     return OIIO::ImageBufAlgo::convolve(dst, src, kernel, normalize, roi,
                                         nthreads);
 }
@@ -2088,6 +2296,41 @@ imagebufalgo_laplacian(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
     if (refuse_empty_region(dst, src, roi, "laplacian"))
         return false;
     return OIIO::ImageBufAlgo::laplacian(dst, src, roi, nthreads);
+}
+
+// median_filter_impl keeps one window of floats per channel on the stack,
+// OIIO_ALLOCA(float, width * height) for each of R's channels
+// (imagebufalgo.cpp:1155-1158 at v3.2.3.0), on whichever thread runs the
+// chunk: a pool thread, or the caller's own for a small image. A large window
+// overflows that stack, which ends the process, and width * height itself
+// overflows int above 46340. The thread pool takes the platform's default
+// stack: 512 KB on macOS, 1 MB on Windows, 8 MB on most Linux systems. The
+// windows are kept to half the smallest of those, 65536 floats (256 KB)
+// across the channels, leaving the other half for the frames beneath: 256x256
+// for one channel, 128x128 for four. dilate and erode keep one value per
+// channel whatever the window, so they need no bound.
+constexpr double kMedianStackFloats = 65536.0;
+
+static bool
+refuse_median_window_on_the_stack(ImageBuf& dst, const ImageBuf& src,
+                                  double width, double height,
+                                  const char* operation)
+{
+    // R is the destination, which IBAprep sizes from the source when it is
+    // empty and which may be wider when it is not.
+    const double channels = std::max({ 1, src.nchannels(),
+                                       dst.initialized() ? dst.nchannels()
+                                                         : 0 });
+    if (width * height * channels <= kMedianStackFloats)
+        return false;
+    dst.errorfmt(
+        "{}: a {} by {} median window over {} channels is {} floats, which "
+        "OpenImageIO keeps on the thread's stack and would overflow it; the "
+        "largest it takes here is {} floats. Use a smaller window, or "
+        "median-filter fewer channels at a time",
+        operation, width, height, channels, width * height * channels,
+        kMedianStackFloats);
+    return true;
 }
 
 bool
@@ -2114,6 +2357,43 @@ imagebufalgo_unsharp_mask(ImageBuf& dst, const ImageBuf& src,
             "with a kernel of NaN",
             width);
         return false;
+    }
+    // Above a width of three the blur is a normalised 1 x width binomial,
+    // whose taps sum to 2^(n-1) for n odd-rounded taps: from 129 the float
+    // sum overflows or rounds to its edge, depending on the order of the
+    // additions. Normalising an overflowed sum leaves zeros or NaN, the blur
+    // is NaN, every difference fails unsharp_impl's threshold test, and the
+    // image comes back unsharpened under a success. 127 is the widest whose
+    // sum is certain to fit. The positive comparison refuses NaN too.
+    if (is_binomial(kernel) && !(width <= 127.0f)) {
+        dst.errorfmt(
+            "unsharp_mask: a binomial blur of width {} has a tap sum beyond "
+            "the range of float, so OpenImageIO would blur with a kernel of "
+            "zeros or NaN and return the image unsharpened. Use a width of "
+            "127 or less, or a gaussian blur",
+            width);
+        return false;
+    }
+    // The median branch runs median_filter(Blurry, src, ceilf(width), 0)
+    // (imagebufalgo.cpp:1057 at v3.2.3.0). A window one pixel wide is not the
+    // pixel itself there: w_2 = max(1, width / 2) (:1153) puts it one up and
+    // one left, so a width of one or less sharpens against a shifted copy;
+    // [1,2,3,4] came back as [2,4,6,8]. Widths in (1,2) round up to a real
+    // 2x2 window and stay allowed. The positive comparison refuses NaN, and
+    // the stack bound below keeps ceilf(width) well inside an int.
+    if (to_string_view(kernel) == "median") {
+        if (!(width > 1.0f)) {
+            dst.errorfmt(
+                "unsharp_mask: a median blur needs a width above 1, got {}; "
+                "OpenImageIO's one-pixel median is the pixel up and to the "
+                "left, which would sharpen against a shifted image",
+                width);
+            return false;
+        }
+        const double side = std::ceil(double(width));
+        if (refuse_median_window_on_the_stack(dst, src, side, side,
+                                              "unsharp_mask"))
+            return false;
     }
     if (dst.initialized() && dst.spec().format != src.spec().format) {
         // The final pass dispatches on the destination's type and then reads
@@ -2175,6 +2455,11 @@ imagebufalgo_median_filter(ImageBuf& dst, const ImageBuf& src, int width,
         return false;
     if (!check_window(dst, "median_filter", width, height))
         return false;
+    // Height 0 or -1 means the width, as median_filter_impl reads it.
+    if (refuse_median_window_on_the_stack(dst, src, width,
+                                          height > 0 ? height : width,
+                                          "median_filter"))
+        return false;
     return OIIO::ImageBufAlgo::median_filter(dst, src, width, height, roi,
                                              nthreads);
 }
@@ -2228,11 +2513,12 @@ imagebufalgo_fft(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
     //
     // Zero-padding out to a display window a few times the data window is
     // ordinary; a union orders of magnitude larger is two windows that
-    // disagree, not padding.
+    // disagree, not padding. A region the caller names is the size they asked
+    // for, whatever the windows say, so this bounds the default region only.
     const ROI transformed = OIIO::roi_union(src.roi(), src.roi_full());
     const OIIO::imagesize_t held      = src.roi().npixels();
     const OIIO::imagesize_t requested = transformed.npixels();
-    if (requested > held * 16 + 1024) {
+    if (!roi.defined() && requested > held * 16 + 1024) {
         dst.errorfmt(
             "fft: the source's pixels span {},{} to {},{} but its display "
             "window spans {},{} to {},{}, so the transform would cover {} "
@@ -2243,7 +2529,57 @@ imagebufalgo_fft(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
             src.roi_full().yend, requested, held);
         return false;
     }
-    return OIIO::ImageBufAlgo::fft(dst, src, roi, nthreads);
+
+    // fft copies the region into its origin-based working buffer with
+    // paste(A, 0, 0, 0, 0, src, roi) (imagebufalgo.cpp:1414 at v3.2.3.0), and
+    // paste's offsets are added to the region's own coordinates, not to the
+    // origin (imagebufalgo_copy.cpp:148). So source pixel (x,y) of channel c
+    // lands at A(x,y) in channel c: a region that does not start at (0,0) is
+    // transformed as zeros, or as a shifted and part-zeroed copy, and one that
+    // starts at channel 1 comes back as i times its transform. The documented
+    // result is the transform of the region named, so the shim does the move
+    // fft leaves out: it pastes that one channel into a buffer at the origin
+    // and transforms the buffer. Pixels the region covers but the source does
+    // not hold stay zero, which is the padding fft gives a region at the
+    // origin. A volume is passed through for fft to refuse.
+    const ROI region = roi.defined() ? roi : transformed;
+    if ((region.xbegin == 0 && region.ybegin == 0 && region.zbegin == 0
+         && region.chbegin == 0)
+        || src.spec().depth > 1)
+        return OIIO::ImageBufAlgo::fft(dst, src, roi, nthreads);
+
+    ImageSpec spec = src.spec();
+    spec.x = spec.y = spec.z = 0;
+    spec.full_x = spec.full_y = spec.full_z = 0;
+    spec.width = spec.full_width = region.width();
+    spec.height = spec.full_height = region.height();
+    spec.depth = spec.full_depth = 1;
+    spec.tile_width = spec.tile_height = spec.tile_depth = 0;
+    spec.nchannels = 1;
+    spec.set_format(OIIO::TypeDesc::FLOAT);
+    spec.channelformats.clear();
+    spec.default_channel_names();
+    spec.alpha_channel = -1;
+    spec.z_channel     = -1;
+    // A failed allocation leaves the buffer looking initialized with no
+    // pixels behind it, and zero() and paste() would write through that.
+    ImageBuf at_origin(spec);
+    if (!at_origin.localpixels()) {
+        dst.errorfmt("fft: could not allocate {} x {} floats for the region: "
+                     "{}",
+                     spec.width, spec.height, at_origin.geterror());
+        return false;
+    }
+    OIIO::ImageBufAlgo::zero(at_origin);
+    ROI one_channel  = region;
+    one_channel.chend = one_channel.chbegin + 1;
+    if (!OIIO::ImageBufAlgo::paste(at_origin, -region.xbegin, -region.ybegin,
+                                   -region.zbegin, -region.chbegin, src,
+                                   one_channel, nthreads)) {
+        dst.errorfmt("fft: {}", at_origin.geterror());
+        return false;
+    }
+    return OIIO::ImageBufAlgo::fft(dst, at_origin, ROI(), nthreads);
 }
 
 bool
@@ -2285,6 +2621,52 @@ imagebufalgo_ifft(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
             src.roi_full().yend);
         return false;
     }
+
+    // A region the caller names has the same flaw on its own. ifft takes only
+    // its width and height, allocates its working buffer at the origin, and
+    // reads the source at the buffer's coordinates (hfft_(B, src, ...) at
+    // imagebufalgo.cpp:1476 at v3.2.3.0, reading src.pixeladdr(x, y) at
+    // :1356). So a region away from the origin is transformed as the
+    // source's top-left corner instead, and a region larger than the source
+    // reads rows it does not have: on 3.2 image_span's bounds check aborts the
+    // process, on 3.1 it reads past the allocation, and a region only wider
+    // than the source reads past the end of the last row on both.
+    //
+    // Inside the source, the region is cut out to the origin and transformed
+    // there, which is the documented result and keeps hfft_'s own
+    // precondition, dst.roi() == src.roi(), true. A region reaching outside
+    // the source is refused: there is nothing there to transform.
+    const ROI held = src.roi();
+    if (roi.defined()
+        && (roi.xbegin != held.xbegin || roi.ybegin != held.ybegin
+            || roi.xend != held.xend || roi.yend != held.yend)) {
+        if (roi.xbegin < held.xbegin || roi.ybegin < held.ybegin
+            || roi.xend > held.xend || roi.yend > held.yend) {
+            dst.errorfmt(
+                "ifft: the region {},{} to {},{} reaches outside the source, "
+                "which holds {},{} to {},{}; OpenImageIO would read pixels "
+                "that are not there. Name a region inside the source",
+                roi.xbegin, roi.ybegin, roi.xend, roi.yend, held.xbegin,
+                held.ybegin, held.xend, held.yend);
+            return false;
+        }
+        // Leave the shapes ifft refuses on its own to it, so its message is
+        // the one the caller sees.
+        if (src.nchannels() == 2 && src.spec().format == OIIO::TypeDesc::FLOAT
+            && src.spec().depth == 1) {
+            ROI part    = roi;
+            part.zbegin = held.zbegin;
+            part.zend   = held.zend;
+            part.chbegin = 0;
+            part.chend   = 2;
+            ImageBuf at_origin;
+            if (!OIIO::ImageBufAlgo::cut(at_origin, src, part, nthreads)) {
+                dst.errorfmt("ifft: {}", at_origin.geterror());
+                return false;
+            }
+            return OIIO::ImageBufAlgo::ifft(dst, at_origin, ROI(), nthreads);
+        }
+    }
     return OIIO::ImageBufAlgo::ifft(dst, src, roi, nthreads);
 }
 
@@ -2306,12 +2688,96 @@ imagebufalgo_complex_to_polar(ImageBuf& dst, const ImageBuf& src, const ROI& roi
     return OIIO::ImageBufAlgo::complex_to_polar(dst, src, roi, nthreads);
 }
 
+namespace {
+
+// rotate90 and rotate270 map pixels as though the source's display window
+// started at (0,0). rotate90 reads src(d.y, full.xend - 1 - d.x) and places
+// its pixels from full.yend - roi.yend (imagebufalgo_orient.cpp:153 and :184
+// at v3.2.3.0); rotate270 reads src(full.yend - 1 - d.y, d.x) and places them
+// from full.xend - roi.xend (:267 and :298). Neither term carries the window's
+// origin, so a window anywhere else returns black where the reads miss the
+// source, or the right pixels in a data window outside the display window,
+// and reports success either way. reorient reaches the same code for its
+// orientations 5 to 8. The arithmetic is the same on every supported
+// library, so the refusal is unconditional.
+bool
+refuse_quarter_turn_off_origin(ImageBuf& dst, const ImageBuf& src,
+                               const char* operation)
+{
+    const ROI full = src.roi_full();
+    if (full.xbegin == 0 && full.ybegin == 0)
+        return false;
+    dst.errorfmt(
+        "{}: the source's display window starts at {},{}; OpenImageIO turns "
+        "it as though it started at 0,0 and misplaces every pixel. Move the "
+        "display window and the pixels to the origin first (set_full_window "
+        "and set_origin), turn that, and move the result back",
+        operation, full.xbegin, full.ybegin);
+    return true;
+}
+
+// The edge of the destination's display window a quarter-turn kernel reads.
+enum class TurnReads { LeftEdge, RightEdge, BottomEdge };
+
+// The kernels read the DESTINATION's display window (dst_roi_full in the
+// lines above), and upstream installs the rotated window only on a
+// destination it allocates itself (:195, :309). A pre-allocated destination
+// whose window ends anywhere else is filled from the wrong source pixels.
+// Only the one edge each kernel reads has to agree: rotate90 reads the right
+// edge, rotate270 the bottom one, and flop, which reorient's orientation 5
+// ends with, the left one (:81).
+bool
+refuse_disagreeing_turn_destination(ImageBuf& dst, const ImageBuf& src,
+                                    TurnReads reads, const char* operation)
+{
+    if (!dst.initialized())
+        return false;
+    // The display window upstream would give the result: the source's,
+    // turned about its own origin.
+    const ROI from = src.roi_full();
+    const ROI full = dst.roi_full();
+    int edge = 0, wanted = 0;
+    const char* which = "";
+    switch (reads) {
+    case TurnReads::LeftEdge:
+        edge   = full.xbegin;
+        wanted = from.xbegin;
+        which  = "left";
+        break;
+    case TurnReads::RightEdge:
+        edge   = full.xend;
+        wanted = from.xbegin + from.height();
+        which  = "right";
+        break;
+    case TurnReads::BottomEdge:
+        edge   = full.yend;
+        wanted = from.ybegin + from.width();
+        which  = "bottom";
+        break;
+    }
+    if (edge == wanted)
+        return false;
+    dst.errorfmt(
+        "{}: the destination's display window has its {} edge at {}, where "
+        "the turned source's has it at {}; OpenImageIO maps the pixels from "
+        "the destination's window and would fill it from the wrong ones. "
+        "Pass an empty destination, or one whose display window is the "
+        "turned source's",
+        operation, which, edge, wanted);
+    return true;
+}
+
+}  // namespace
+
 bool
 imagebufalgo_rotate90(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
                       int nthreads)
 {
     if (refuse_empty_region(dst, src, roi, "rotate90")
-        || refuse_wide_region(dst, src, roi, "rotate90"))
+        || refuse_wide_region(dst, src, roi, "rotate90")
+        || refuse_quarter_turn_off_origin(dst, src, "rotate90")
+        || refuse_disagreeing_turn_destination(dst, src, TurnReads::RightEdge,
+                                               "rotate90"))
         return false;
     return OIIO::ImageBufAlgo::rotate90(dst, src, roi, nthreads);
 }
@@ -2331,7 +2797,10 @@ imagebufalgo_rotate270(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
                        int nthreads)
 {
     if (refuse_empty_region(dst, src, roi, "rotate270")
-        || refuse_wide_region(dst, src, roi, "rotate270"))
+        || refuse_wide_region(dst, src, roi, "rotate270")
+        || refuse_quarter_turn_off_origin(dst, src, "rotate270")
+        || refuse_disagreeing_turn_destination(dst, src, TurnReads::BottomEdge,
+                                               "rotate270"))
         return false;
     return OIIO::ImageBufAlgo::rotate270(dst, src, roi, nthreads);
 }
@@ -2339,6 +2808,41 @@ imagebufalgo_rotate270(ImageBuf& dst, const ImageBuf& src, const ROI& roi,
 bool
 imagebufalgo_reorient(ImageBuf& dst, const ImageBuf& src, int nthreads)
 {
+    // Orientations 5 to 8 are quarter turns (imagebufalgo_orient.cpp:365-380
+    // at v3.2.3.0): 6 is rotate90 and 8 rotate270 straight into dst, 7 is a
+    // flop into a fresh buffer and then rotate90 into dst, and 5 is rotate90
+    // into a fresh buffer and then a flop into dst. 1 to 4 copy, flop, flip
+    // or rotate180, which carry the window's origin and need no check.
+    const int orientation = src.orientation();
+    if (orientation >= 5 && orientation <= 8) {
+        const TurnReads reads = orientation == 5 ? TurnReads::LeftEdge
+                                : orientation == 8 ? TurnReads::BottomEdge
+                                                   : TurnReads::RightEdge;
+        if (refuse_quarter_turn_off_origin(dst, src, "reorient")
+            || refuse_disagreeing_turn_destination(dst, src, reads,
+                                                   "reorient"))
+            return false;
+    }
+    if (orientation == 5 || orientation == 7) {
+        // Before 3.2 the two were swapped: 5 ran rotate270 and then flop,
+        // giving the transverse, and 7 ran flip and then rotate90, giving the
+        // transpose (v3.1.12.0 imagebufalgo_orient.cpp:364-378). Upstream
+        // corrected both in PR #5350, first released in 3.2. This is that
+        // corrected sequence, run the same way on every library, so the
+        // guards above describe what happens.
+        ImageBuf tmp;
+        bool ok = orientation == 5
+                      ? OIIO::ImageBufAlgo::rotate90(tmp, src, ROI(), nthreads)
+                      : OIIO::ImageBufAlgo::flop(tmp, src, ROI(), nthreads);
+        if (ok)
+            ok = orientation == 5
+                     ? OIIO::ImageBufAlgo::flop(dst, tmp, ROI(), nthreads)
+                     : OIIO::ImageBufAlgo::rotate90(dst, tmp, ROI(), nthreads);
+        else
+            dst.errorfmt("{}", tmp.geterror());
+        dst.set_orientation(1);
+        return ok;
+    }
     const bool succeeded = OIIO::ImageBufAlgo::reorient(dst, src, nthreads);
     if (!succeeded && !dst.has_error()) {
         // reorient's switch has no default arm, so an Orientation outside 1..8

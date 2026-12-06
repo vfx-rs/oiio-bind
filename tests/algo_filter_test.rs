@@ -379,3 +379,284 @@ fn the_polar_conversions_need_exactly_two_channels() {
     assert!(algo::complex_to_polar(&mut result, &three, None).is_err());
     assert!(algo::polar_to_complex(&mut result, &three, None).is_err());
 }
+
+/// Every value of a whole image, in data-window order.
+fn every_value(image: &ImageBuf) -> Vec<f32> {
+    let roi = image.spec().unwrap().data_window().unwrap();
+    let mut values = vec![0.0_f32; roi.element_count().unwrap()];
+    image.get_pixels_into(roi, &mut values).unwrap();
+    values
+}
+
+/// The real and imaginary DC term of a transform. The transform is unitary,
+/// so for a constant region it is the value times the square root of the
+/// region's pixel count.
+fn dc_term(frequency: &ImageBuf) -> [f32; 2] {
+    let mut dc = [0.0_f32; 2];
+    frequency
+        .get_pixels_into(Roi::new(0..1, 0..1, 0..1, 0..2).unwrap(), &mut dc)
+        .unwrap();
+    dc
+}
+
+/// fft pastes the region into its working buffer at the region's own
+/// coordinates rather than at the origin, so a region that does not start at
+/// (0,0), or that starts above channel zero, used to transform zeros, or a
+/// shifted and part-zeroed region, or i times the channel. The documented
+/// result is the transform of the region named; that is what comes back now.
+#[test]
+fn fft_transforms_the_region_it_is_given_wherever_it_starts() {
+    // Data and display windows both at (100,50), with the default region.
+    let placed = ImageSpec::new(8, 8, 1, PixelFormat::F32)
+        .unwrap()
+        .with_origin([100, 50, 0])
+        .with_full_window([100, 50, 0], [8, 8, 1])
+        .unwrap();
+    let mut source = ImageBuf::new(&placed).unwrap();
+    algo::fill(&mut source, &[1.0], None).unwrap();
+    let mut frequency = ImageBuf::empty().unwrap();
+    algo::fft(&mut frequency, &source, None).unwrap();
+    let dc = dc_term(&frequency);
+    assert!(
+        (dc[0] - 8.0).abs() < 1e-4 && dc[1].abs() < 1e-4,
+        "an image away from the origin: DC {dc:?}, want (8,0)"
+    );
+
+    // An overscan-style window at negative coordinates.
+    let overscan = ImageSpec::new(8, 8, 1, PixelFormat::F32)
+        .unwrap()
+        .with_origin([-4, -4, 0])
+        .with_full_window([-4, -4, 0], [8, 8, 1])
+        .unwrap();
+    let mut source = ImageBuf::new(&overscan).unwrap();
+    algo::fill(&mut source, &[1.0], None).unwrap();
+    let mut frequency = ImageBuf::empty().unwrap();
+    algo::fft(&mut frequency, &source, None).unwrap();
+    let dc = dc_term(&frequency);
+    assert!(
+        (dc[0] - 8.0).abs() < 1e-4 && dc[1].abs() < 1e-4,
+        "an image at negative coordinates: DC {dc:?}, want (8,0)"
+    );
+
+    // An explicit region away from the origin, on an image at the origin.
+    // Only the right half holds ones, so the left half would give zero.
+    let mut source = single_channel(16, 16);
+    let right = Roi::new(8..16, 0..8, 0..1, 0..1).unwrap();
+    algo::fill(&mut source, &[1.0], Some(right)).unwrap();
+    let mut frequency = ImageBuf::empty().unwrap();
+    algo::fft(&mut frequency, &source, Some(right)).unwrap();
+    assert_eq!(frequency.spec().unwrap().dimensions(), [8, 8, 1]);
+    let dc = dc_term(&frequency);
+    assert!(
+        (dc[0] - 8.0).abs() < 1e-4 && dc[1].abs() < 1e-4,
+        "an offset region: DC {dc:?}, want (8,0)"
+    );
+
+    // A region whose channels start at 1 transforms channel 1 as the real
+    // part, not as the imaginary one.
+    let two = ImageSpec::new(8, 8, 2, PixelFormat::F32).unwrap();
+    let mut source = ImageBuf::new(&two).unwrap();
+    algo::fill(&mut source, &[0.0, 1.0], None).unwrap();
+    let mut frequency = ImageBuf::new(&two).unwrap();
+    algo::fft(
+        &mut frequency,
+        &source,
+        Some(Roi::new(0..8, 0..8, 0..1, 1..2).unwrap()),
+    )
+    .unwrap();
+    let dc = dc_term(&frequency);
+    assert!(
+        (dc[0] - 8.0).abs() < 1e-4 && dc[1].abs() < 1e-4,
+        "channel 1: DC {dc:?}, want (8,0)"
+    );
+
+    // A region at the origin, zero-padded past the pixels, is unchanged:
+    // eight ones in a 16x16 transform.
+    let mut source = single_channel(8, 1);
+    algo::fill(&mut source, &[1.0], None).unwrap();
+    let mut frequency = ImageBuf::empty().unwrap();
+    algo::fft(
+        &mut frequency,
+        &source,
+        Some(Roi::new(0..16, 0..16, 0..1, 0..1).unwrap()),
+    )
+    .unwrap();
+    let dc = dc_term(&frequency);
+    assert!(
+        (dc[0] - 0.5).abs() < 1e-5 && dc[1].abs() < 1e-5,
+        "zero padding: DC {dc:?}, want (0.5,0)"
+    );
+}
+
+/// The size bound on fft is about the default region, the union of two
+/// windows that may sit far apart. A small region the caller names is not
+/// that, so it is transformed even when the windows disagree.
+#[test]
+fn fft_takes_a_small_named_region_of_an_image_with_a_distant_display_window() {
+    let spec = ImageSpec::new(8, 8, 1, PixelFormat::F32)
+        .unwrap()
+        .with_full_window([100_000, 100_000, 0], [8, 8, 1])
+        .unwrap();
+    let mut source = ImageBuf::new(&spec).unwrap();
+    algo::fill(&mut source, &[1.0], None).unwrap();
+
+    // The default region spans everything between the two windows.
+    let mut frequency = ImageBuf::empty().unwrap();
+    assert!(algo::fft(&mut frequency, &source, None).is_err());
+
+    let mut frequency = ImageBuf::empty().unwrap();
+    algo::fft(
+        &mut frequency,
+        &source,
+        Some(Roi::new(0..8, 0..8, 0..1, 0..1).unwrap()),
+    )
+    .unwrap();
+    let dc = dc_term(&frequency);
+    assert!(
+        (dc[0] - 8.0).abs() < 1e-4 && dc[1].abs() < 1e-4,
+        "DC {dc:?}"
+    );
+}
+
+/// A frequency-domain image to invert, with no symmetry that would hide a
+/// region read from the wrong place.
+fn complex_source() -> ImageBuf {
+    let spec = ImageSpec::new(8, 8, 2, PixelFormat::F32).unwrap();
+    let mut source = ImageBuf::new(&spec).unwrap();
+    let values: Vec<f32> = (0..128).map(|i| ((i * 7) % 13) as f32).collect();
+    source
+        .set_pixels(spec.data_window().unwrap(), &values)
+        .unwrap();
+    source
+}
+
+/// ifft allocates its working buffer at the origin with the region's size and
+/// then reads the source at those same coordinates, so any region but the
+/// whole source used to come back as the transform of the source's top-left
+/// corner. The documented result is the transform of the region named.
+#[test]
+fn ifft_transforms_the_region_it_is_given() {
+    let source = complex_source();
+    for region in [
+        Roi::new(4..8, 4..8, 0..1, 0..1).unwrap(),
+        Roi::new(0..4, 0..4, 0..1, 0..1).unwrap(),
+        Roi::new(2..8, 1..5, 0..1, 0..2).unwrap(),
+    ] {
+        let mut spatial = ImageBuf::empty().unwrap();
+        algo::ifft(&mut spatial, &source, Some(region)).unwrap();
+
+        let mut part = ImageBuf::empty().unwrap();
+        algo::cut(
+            &mut part,
+            &source,
+            Some(region.with_channels(0..2).unwrap()),
+        )
+        .unwrap();
+        let mut want = ImageBuf::empty().unwrap();
+        algo::ifft(&mut want, &part, None).unwrap();
+
+        let spec = spatial.spec().unwrap();
+        assert_eq!(spec.origin(), [0, 0, 0], "{region:?}");
+        assert_eq!(
+            spec.dimensions(),
+            [region.width() as u32, region.height() as u32, 1],
+            "{region:?}"
+        );
+        let (got, want) = (every_value(&spatial), every_value(&want));
+        for (index, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert!((a - b).abs() < 1e-4, "{region:?} at {index}: {a} vs {b}");
+        }
+    }
+}
+
+/// A region reaching past the source makes ifft read rows the source does
+/// not have: on 3.2 that aborts the process in image_span's bounds check, on
+/// 3.1 it reads past the allocation, and a region only wider than the source
+/// reads past the end of its last row on both.
+#[test]
+fn ifft_of_a_region_reaching_outside_the_source_is_refused() {
+    let source = complex_source();
+    for region in [
+        Roi::new(0..16, 0..16, 0..1, 0..1).unwrap(),
+        Roi::new(0..16, 0..8, 0..1, 0..1).unwrap(),
+        Roi::new(-2..6, 0..8, 0..1, 0..1).unwrap(),
+        Roi::new(0..1000, 0..1000, 0..1, 0..3).unwrap(),
+    ] {
+        let mut spatial = ImageBuf::empty().unwrap();
+        let error = algo::ifft(&mut spatial, &source, Some(region)).unwrap_err();
+        println!("{region:?}: {error}");
+        assert!(error.to_string().contains("outside"), "{error}");
+    }
+}
+
+/// unsharp_mask's median branch runs `median_filter(src, ceilf(width), 0)`,
+/// and a median window of one reads the pixel up and to the left of each
+/// pixel rather than the pixel itself, so a width of one or less sharpened
+/// against a shifted copy. Measured: [1,2,3,4] came back as [2,4,6,8].
+#[test]
+fn unsharp_mask_with_a_one_pixel_median_is_refused() {
+    let spec = ImageSpec::new(4, 1, 1, PixelFormat::F32).unwrap();
+    let mut source = ImageBuf::new(&spec).unwrap();
+    let values = [1.0_f32, 2.0, 3.0, 4.0];
+    source
+        .set_pixels(spec.data_window().unwrap(), &values)
+        .unwrap();
+    for width in [1.0_f32, 0.5, 0.0, -3.0, f32::NAN, 1.0e10] {
+        let mut dst = ImageBuf::empty().unwrap();
+        let outcome = algo::unsharp_mask(&mut dst, &source, "median", width, 1.0, 0.0, None);
+        if let Ok(()) = outcome {
+            panic!("width {width}: accepted, giving {:?}", every_value(&dst));
+        }
+        println!("width {width}: {}", outcome.unwrap_err());
+    }
+
+    // A width between one and two rounds up to a real 2x2 median, which is
+    // what width 2 gives.
+    let mut source = single_channel(8, 8);
+    for y in 0..8 {
+        for x in 0..8 {
+            set(&mut source, x, y, ((x * 3 + y * 5) % 7) as f32);
+        }
+    }
+    let mut fractional = ImageBuf::empty().unwrap();
+    algo::unsharp_mask(&mut fractional, &source, "median", 1.5, 1.0, 0.0, None).unwrap();
+    let mut whole = ImageBuf::empty().unwrap();
+    algo::unsharp_mask(&mut whole, &source, "median", 2.0, 1.0, 0.0, None).unwrap();
+    assert_eq!(every_value(&fractional), every_value(&whole));
+}
+
+/// The median kernel keeps one window of floats per channel on the stack
+/// (`OIIO_ALLOCA(float, width * height)`), so a large window is a stack
+/// overflow, which ends the process, on every library.
+#[test]
+fn a_median_window_too_large_for_the_stack_is_refused() {
+    let source = single_channel(4, 4);
+    let mut dst = ImageBuf::empty().unwrap();
+    let error = algo::median_filter(&mut dst, &source, 1000, None, None).unwrap_err();
+    println!("median_filter 1000: {error}");
+    assert!(error.to_string().contains("window"), "{error}");
+    let mut dst = ImageBuf::empty().unwrap();
+    let error = algo::median_filter(&mut dst, &source, 3, Some(100_000), None).unwrap_err();
+    println!("median_filter 3x100000: {error}");
+    let mut dst = ImageBuf::empty().unwrap();
+    let error =
+        algo::unsharp_mask(&mut dst, &source, "median", 1000.0, 1.0, 0.0, None).unwrap_err();
+    println!("unsharp_mask median 1000: {error}");
+
+    // An ordinary large window still runs. dilate and erode keep no window,
+    // so they take any size.
+    let mut dst = ImageBuf::empty().unwrap();
+    algo::median_filter(&mut dst, &source, 63, None, None).unwrap();
+    let mut dst = ImageBuf::empty().unwrap();
+    algo::dilate(&mut dst, &source, 1000, None, None).unwrap();
+
+    // The bound counts every channel of the window: four channels of 128x128
+    // fit, and sixteen channels of 129x129 do not, though one would.
+    let rgba = ImageBuf::new(&ImageSpec::new(4, 4, 4, PixelFormat::F32).unwrap()).unwrap();
+    let mut dst = ImageBuf::empty().unwrap();
+    algo::median_filter(&mut dst, &rgba, 128, None, None).unwrap();
+    let wide = ImageBuf::new(&ImageSpec::new(4, 4, 16, PixelFormat::F32).unwrap()).unwrap();
+    let mut dst = ImageBuf::empty().unwrap();
+    let error = algo::median_filter(&mut dst, &wide, 129, None, None).unwrap_err();
+    assert!(error.to_string().contains("window"), "{error}");
+}

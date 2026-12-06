@@ -201,3 +201,170 @@ fn unsharp_mask_refuses_an_even_binomial_width_too() {
         "an odd binomial unsharp should not produce NaN"
     );
 }
+
+/// The binomial taps, their products and the normalising sum are all float
+/// (imagebufalgo.cpp:921-927, :977-984 and :999-1005 at v3.2.3.0). The taps
+/// of an n-tap binomial sum to 2^(n-1), past FLT_MAX from 129 taps, and a
+/// single tap passes it from 133. The sum then overflows to infinity and
+/// normalising leaves a kernel of zeros, or a centre tap is itself infinite
+/// and normalising leaves NaN. OpenImageIO reports neither.
+#[test]
+fn an_overflowing_binomial_kernel_is_refused_or_finite_and_normalised() {
+    for (width, height) in [
+        (129.0_f32, 1.0_f32),
+        (1.0, 129.0),
+        (67.0, 67.0),
+        (69.0, 69.0),
+        (133.0, 1.0),
+        (1_000_001.0, 1.0),
+    ] {
+        match algo::make_kernel("binomial", width, height, true) {
+            Err(error) => {
+                println!("{width}x{height}: {error}");
+                assert!(error.to_string().contains("binomial"), "{error}");
+            }
+            Ok(kernel) => {
+                let values = kernel_values(&kernel).unwrap();
+                assert!(
+                    values.iter().all(|tap| tap.is_finite()),
+                    "{width}x{height}: a non-finite tap"
+                );
+                let sum: f64 = values.iter().map(|&tap| f64::from(tap)).sum();
+                assert!(
+                    (sum - 1.0).abs() < 1e-3,
+                    "{width}x{height}: taps sum to {sum}"
+                );
+            }
+        }
+    }
+
+    // Sizes whose sum fits in float still build, exactly.
+    let kernel = algo::make_kernel("binomial", 127.0, 1.0, true).unwrap();
+    let values = kernel_values(&kernel).unwrap();
+    let expected = binomial(127, 1);
+    for (got, want) in values.iter().zip(&expected) {
+        assert!((got - want).abs() <= want * 1e-4, "127x1: {got} vs {want}");
+    }
+    algo::make_kernel("binomial", 63.0, 63.0, true).unwrap();
+}
+
+/// Without normalising there is no sum to overflow, so the kernel is finite
+/// until a single tap passes FLT_MAX, at 133 taps.
+#[test]
+fn an_unnormalised_binomial_is_refused_only_when_a_tap_overflows() {
+    for (width, height) in [(67.0_f32, 67.0_f32), (131.0, 1.0), (129.0, 1.0)] {
+        let kernel = algo::make_kernel("binomial", width, height, false)
+            .unwrap_or_else(|error| panic!("{width}x{height}: {error}"));
+        let values = kernel_values(&kernel).unwrap();
+        assert!(
+            values.iter().all(|tap| tap.is_finite() && *tap >= 1.0),
+            "{width}x{height}: {:?}",
+            values.iter().find(|tap| !tap.is_finite())
+        );
+    }
+    let error = algo::make_kernel("binomial", 133.0, 1.0, false).unwrap_err();
+    println!("133x1 unnormalised: {error}");
+}
+
+/// convolve's normalise divides by the float sum of the kernel's taps
+/// (imagebufalgo.cpp:850-856 at v3.2.3.0). A sum of zero makes every pixel
+/// NaN or infinite, and a sum past FLT_MAX makes every pixel zero; either
+/// way the call reports success.
+#[test]
+fn convolve_refuses_to_normalise_by_a_sum_it_cannot_divide_by() {
+    let spec = ImageSpec::new(8, 8, 1, PixelFormat::F32).unwrap();
+    let mut src = ImageBuf::new(&spec).unwrap();
+    algo::fill(&mut src, &[0.5], None).unwrap();
+
+    // 129 binomial taps sum to 2^128.
+    let wide = algo::make_kernel("binomial", 129.0, 1.0, false).unwrap();
+    // The Laplacian sums to zero by design.
+    let laplacian = algo::make_kernel("laplacian", 3.0, 3.0, false).unwrap();
+    for (name, kernel) in [("binomial 129x1", &wide), ("laplacian", &laplacian)] {
+        let mut dst = ImageBuf::empty().unwrap();
+        match algo::convolve(&mut dst, &src, kernel, true, None) {
+            Err(error) => {
+                println!("{name}: {error}");
+                assert!(error.to_string().contains("sum"), "{error}");
+            }
+            Ok(()) => {
+                let values = kernel_values(&dst).unwrap();
+                assert!(
+                    values.iter().all(|v| (v - 0.5).abs() < 1e-4),
+                    "{name}: a normalised blur of a flat image changed it: {:?}",
+                    &values[..4]
+                );
+            }
+        }
+    }
+
+    // Unnormalised, the Laplacian of a flat image is zero, as it should be.
+    let mut dst = ImageBuf::empty().unwrap();
+    algo::convolve(&mut dst, &src, &laplacian, false, None).unwrap();
+    assert!(kernel_values(&dst).unwrap().iter().all(|v| v.abs() < 1e-6));
+}
+
+/// unsharp_mask blurs with `make_kernel(kernel, 1, width)` above a width of
+/// three, normalised, so a binomial width of 129 or more blurs with a kernel
+/// of zeros or NaN. The blur is then NaN, every difference fails the
+/// threshold test, and the image comes back unsharpened under a success.
+#[test]
+fn unsharp_mask_refuses_a_binomial_width_whose_kernel_overflows() {
+    // A step across x, so a blur changes it and sharpening has work to do.
+    let spec = ImageSpec::new(8, 8, 1, PixelFormat::F32).unwrap();
+    let step: Vec<f32> = (0..64).map(|i| if i % 8 < 4 { 0.0 } else { 1.0 }).collect();
+    let mut src = ImageBuf::new(&spec).unwrap();
+    src.set_pixels(spec.data_window().unwrap(), &step).unwrap();
+
+    // What a normalised n-tap binomial blur with clamped edges gives at
+    // column x of the step, and so what sharpening with contrast 1 gives.
+    let sharpened = |taps: usize| -> Vec<f32> {
+        let mut row = vec![1.0_f64];
+        for _ in 1..taps {
+            let mut next = vec![0.5_f64; row.len() + 1];
+            next[0] = row[0] / 2.0;
+            for i in 1..row.len() {
+                next[i] = (row[i - 1] + row[i]) / 2.0;
+            }
+            next[row.len()] = row[row.len() - 1] / 2.0;
+            row = next;
+        }
+        let half = (taps / 2) as i64;
+        (0..64)
+            .map(|i| {
+                let x = (i % 8) as i64;
+                let blur: f64 = row
+                    .iter()
+                    .enumerate()
+                    .map(|(k, w)| w * f64::from(step[(x + k as i64 - half).clamp(0, 7) as usize]))
+                    .sum();
+                let s = f64::from(step[i]);
+                (2.0 * s - blur) as f32
+            })
+            .collect()
+    };
+
+    for (width, taps) in [(129.0_f32, 129), (135.0, 135), (1001.0, 1001)] {
+        let mut dst = ImageBuf::empty().unwrap();
+        match algo::unsharp_mask(&mut dst, &src, "binomial", width, 1.0, 0.0, None) {
+            Err(error) => {
+                println!("{width}: {error}");
+                assert!(error.to_string().contains("binomial"), "{error}");
+            }
+            Ok(()) => {
+                let got = kernel_values(&dst).unwrap();
+                let want = sharpened(taps);
+                for (index, (a, b)) in got.iter().zip(&want).enumerate() {
+                    assert!((a - b).abs() < 1e-3, "{width} at {index}: {a}, want {b}");
+                }
+            }
+        }
+    }
+    // 127 taps still fit, and sharpen as they should.
+    let mut dst = ImageBuf::empty().unwrap();
+    algo::unsharp_mask(&mut dst, &src, "binomial", 127.0, 1.0, 0.0, None).unwrap();
+    let got = kernel_values(&dst).unwrap();
+    for (index, (a, b)) in got.iter().zip(&sharpened(127)).enumerate() {
+        assert!((a - b).abs() < 1e-3, "127 at {index}: {a}, want {b}");
+    }
+}
